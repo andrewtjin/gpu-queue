@@ -263,3 +263,23 @@ fn bad_usage_and_missing_programs_are_reported() {
     assert_eq!(missing.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no-such-program"));
 }
+
+#[test]
+fn every_simultaneous_join_gets_its_own_place() {
+    let queue = TempDir::new().unwrap();
+    let mut jobs: Vec<_> = (0..30)
+        .map(|i| {
+            run(queue.path(), &format!("j{i}"), NEVER_FREE, "exit 0")
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    wait_until("all 30 jobs are waiting", || {
+        assert!(jobs.iter_mut().all(|job| job.try_wait().unwrap().is_none()));
+        status(queue.path()).matches("waiting  ").count() == 30
+    });
+    for mut job in jobs {
+        job.kill().unwrap();
+        job.wait().unwrap();
+    }
+}
