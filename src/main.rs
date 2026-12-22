@@ -1,57 +1,75 @@
-mod job;
-mod queue;
+mod client;
+mod runner;
+mod secret;
+mod store;
+mod tree;
 mod vram;
+mod wsl;
 
-use queue::{Queue, State, Ticket, now};
-use std::process::{Command, exit};
-use std::thread::sleep;
-use std::time::Duration;
+use std::process::exit;
+use store::{Pause, Request, Store};
 
 const USAGE: &str = "\
 One queue for this machine's NVIDIA GPU. Jobs run one at a time, first come first served.
 
   gpu run --name NAME --mins N [--max-used-mib M] -- COMMAND [ARGS...]
   gpu status
+  gpu wait ID            follow a job again, for example after a restart
+  gpu cancel ID
+  gpu first ID           put a waiting job at the front; does not stop the running job
+  gpu pause [--stop]     freeze the running job and start nothing new
+  gpu resume
 
-run waits for its turn and for GPU memory in use to fall below M MiB (default 1500),
-runs COMMAND, and exits with its exit code. N is your estimate of the run time in whole
-minutes; it is shown to others and not enforced. Everything COMMAND started is killed
-when it exits or when gpu itself is killed. For WSL: gpu run ... -- wsl -e COMMAND
+run queues COMMAND, follows its output and exits with its exit code. The job starts when its
+turn comes and GPU memory in use is below M MiB (default 1500). N is your estimate in whole
+minutes; it is shown to others and not enforced. The job belongs to a background runner, so
+it continues if the gpu run command is stopped; gpu cancel stops it. Whatever COMMAND started
+is killed when COMMAND exits. For WSL: gpu run ... -- wsl -e COMMAND
 
-Exit codes of gpu itself: 2 for bad usage, 125 for an internal failure.";
+After a reboot or a crash, an unfinished job is started again from its first line once you
+sign in, so COMMAND should resume from its own checkpoint. GPU_QUEUE_START is 1 on the first
+start and higher on later ones. After 5 interruptions the job is given up.
+
+pause keeps the job's progress and its GPU memory. pause --stop frees the memory: the job is
+stopped, and resume starts it again as after a reboot.
+
+Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130 cancelled.";
 
 const DEFAULT_MAX_USED_MIB: u64 = 1500;
-const POLL: Duration = Duration::from_secs(1);
-const HELD: &str = "GPU_QUEUE_HELD";
-const HIDE_GPU: &str = "CUDA_VISIBLE_DEVICES";
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-struct Run {
-    name: String,
-    mins: u64,
-    max_used_mib: u64,
-    command: Vec<String>,
-}
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("run") => match parse_run(&args[1..]) {
-            Ok(request) => run(request),
-            Err(message) => usage_error(&message),
-        },
-        Some("status") if args.len() == 1 => status().map(|()| 0),
-        Some("--help" | "-h" | "help") => {
-            println!("{USAGE}");
-            Ok(0)
-        }
-        _ => usage_error("expected run or status"),
-    };
-    exit(result.unwrap_or_else(|error| {
+    exit(dispatch(&args).unwrap_or_else(|error| {
         eprintln!("gpu: {error}");
         125
     }));
+}
+
+fn dispatch(args: &[String]) -> Result<i32> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(words[..], ["help" | "--help" | "-h"]) {
+        println!("{USAGE}");
+        return Ok(0);
+    }
+    let store = Store::open()?;
+    match words[..] {
+        ["run", ..] => match parse_run(&args[1..]) {
+            Ok(request) => client::run(&store, request),
+            Err(message) => usage_error(&message),
+        },
+        ["status"] => client::status(&store),
+        ["wait", id] => client::follow(&store, job_id(id)),
+        ["cancel", id] => client::cancel(&store, job_id(id)),
+        ["first", id] => client::first(&store, job_id(id)),
+        ["pause"] => client::pause(&store, Pause::Freeze),
+        ["pause", "--stop"] => client::pause(&store, Pause::Stop),
+        ["resume"] => client::resume(&store),
+        [runner::START] => runner::start_detached().map(|()| 0),
+        [runner::RUN] => runner::run(&store).map(|()| 0),
+        _ => usage_error("unknown command or arguments"),
+    }
 }
 
 fn usage_error(message: &str) -> ! {
@@ -59,7 +77,12 @@ fn usage_error(message: &str) -> ! {
     exit(2)
 }
 
-fn parse_run(args: &[String]) -> std::result::Result<Run, String> {
+fn job_id(text: &str) -> u64 {
+    text.parse()
+        .unwrap_or_else(|_| usage_error(&format!("{text} is not a job id")))
+}
+
+fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
     let (mut name, mut mins, mut max_used_mib) = (None, None, DEFAULT_MAX_USED_MIB);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -82,7 +105,7 @@ fn parse_run(args: &[String]) -> std::result::Result<Run, String> {
     if command.is_empty() {
         return Err("no command after --".into());
     }
-    Ok(Run {
+    Ok(Request {
         name,
         mins: mins.ok_or("--mins is required")?,
         max_used_mib,
@@ -95,110 +118,4 @@ fn whole_number(flag: &str, value: &str) -> std::result::Result<u64, String> {
         .parse::<u32>()
         .map(u64::from)
         .map_err(|_| format!("{flag} needs a whole number, got {value}"))
-}
-
-fn run(request: Run) -> Result<i32> {
-    // A nested run would wait forever for the ticket its own parent holds.
-    if std::env::var_os(HELD).is_some() {
-        return launch(&request.command);
-    }
-    let queue = Queue::open()?;
-    let mut ticket = queue.join(&request.name, request.mins)?;
-    wait_for_turn(&queue, &ticket)?;
-    wait_for_vram(request.max_used_mib);
-    queue.mark_running(&mut ticket)?;
-    eprintln!("gpu: running {}", request.name);
-    job::kill_descendants_on_exit()?;
-    launch(&request.command)
-}
-
-fn wait_for_turn(queue: &Queue, ticket: &Ticket) -> Result<()> {
-    let mut last = String::new();
-    loop {
-        let entries = queue.entries()?;
-        let ahead: Vec<_> = entries
-            .iter()
-            .filter(|e| e.number < ticket.number)
-            .collect();
-        let Some(first) = ahead.first() else {
-            return Ok(());
-        };
-        let message = format!("{} ahead, next is {}", ahead.len(), first.name);
-        say_once(&mut last, message);
-        sleep(POLL);
-    }
-}
-
-fn wait_for_vram(max_used_mib: u64) {
-    let mut last = String::new();
-    loop {
-        // The laptop's driver resets now and then, so a failed query is waited out.
-        match vram::read() {
-            Ok(gpu) if gpu.used_mib < max_used_mib => return,
-            Ok(_) => say_once(
-                &mut last,
-                format!(
-                    "first in line, waiting for GPU memory in use to fall below {max_used_mib} MiB"
-                ),
-            ),
-            Err(error) => say_once(&mut last, format!("first in line, but {error}; retrying")),
-        }
-        sleep(POLL);
-    }
-}
-
-fn say_once(last: &mut String, message: String) {
-    if *last != message {
-        eprintln!("gpu: {message}");
-        *last = message;
-    }
-}
-
-fn launch(command: &[String]) -> Result<i32> {
-    job::leave_ctrl_c_to_the_command()?;
-    let mut child = Command::new(&command[0]);
-    child.args(&command[1..]).env(HELD, "1");
-    if std::env::var(HIDE_GPU).is_ok_and(|v| v == "-1") {
-        child.env_remove(HIDE_GPU);
-    }
-    let status = child
-        .status()
-        .map_err(|e| format!("cannot start {}: {e}", command[0]))?;
-    Ok(status.code().unwrap_or(125))
-}
-
-fn status() -> Result<()> {
-    match vram::read() {
-        Ok(gpu) => println!(
-            "GPU: {} of {} MiB used, {}% busy",
-            gpu.used_mib, gpu.total_mib, gpu.busy_percent
-        ),
-        Err(error) => println!("GPU: {error}"),
-    }
-    let entries = Queue::open()?.entries()?;
-    if entries.is_empty() {
-        println!("queue: empty");
-    }
-    let mut wait_mins = 0;
-    for entry in entries {
-        let left = match entry.state {
-            State::Running { since } => {
-                let elapsed = now().saturating_sub(since) / 60;
-                println!(
-                    "running  {}  {elapsed} of ~{} min  pid {}  {}",
-                    entry.name, entry.mins, entry.pid, entry.dir
-                );
-                entry.mins.saturating_sub(elapsed)
-            }
-            State::Waiting => {
-                println!(
-                    "waiting  {}  ~{} min, starts in ~{wait_mins} min  pid {}  {}",
-                    entry.name, entry.mins, entry.pid, entry.dir
-                );
-                entry.mins
-            }
-        };
-        wait_mins += left;
-    }
-    Ok(())
 }

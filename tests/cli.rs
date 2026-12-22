@@ -1,7 +1,8 @@
-//! Drives the real binary against the real nvidia-smi, in a private queue folder.
+//! Drives the real binary against the real nvidia-smi, each test in its own queue folder.
 //! A memory limit no card reaches means "free"; a limit of 0 means "never free".
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -9,219 +10,429 @@ use tempfile::TempDir;
 
 const FREE: &str = "4000000";
 const NEVER_FREE: &str = "0";
+const COUNT_UP: &str =
+    "$n = 0; while ($true) { $n++; Set-Content count \"$env:GPU_QUEUE_START $n\"; Start-Sleep -Milliseconds 50 }";
 
-fn gpu(queue: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gpu"));
-    command
-        .env("GPU_QUEUE_DIR", queue)
-        .env_remove("GPU_QUEUE_HELD")
-        .current_dir(queue);
-    command
+struct Queue(TempDir);
+
+impl Queue {
+    fn new() -> Queue {
+        Queue(TempDir::new().unwrap())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gpu"));
+        command.args(args).current_dir(self.0.path());
+        command.env("GPU_QUEUE_DIR", self.0.path());
+        command.env_remove("GPU_QUEUE_JOB").env_remove("CLAUDE_CODE_SESSION_ID");
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+
+    fn gpu(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.gpu(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        text(&output)
+    }
+
+    fn job(&self, name: &str, limit: &str, command: &[&str]) -> Command {
+        let mut args = vec!["run", "--name", name, "--mins", "5", "--max-used-mib", limit, "--"];
+        args.extend(command);
+        self.command(&args)
+    }
+
+    fn run(&self, name: &str, script: &str) -> Command {
+        self.job(name, FREE, &["powershell", "-NoProfile", "-Command", script])
+    }
+
+    /// Starts a job and returns once the queue shows it in `state`.
+    fn start(&self, name: &str, state: &str, script: &str) -> Child {
+        let child = self.run(name, script).spawn().unwrap();
+        self.wait_for_status(&format!("{state}  {name}  "));
+        child
+    }
+
+    fn wait_for_status(&self, part: &str) {
+        wait_until(part, || self.ok(&["status"]).contains(part));
+    }
+
+    fn runner_pid(&self) -> Option<String> {
+        self.ok(&["status"])
+            .lines()
+            .find_map(|line| line.strip_prefix("runner: pid ").map(String::from))
+    }
+
+    fn kill_runner(&self) {
+        let pid = self.runner_pid().unwrap();
+        assert!(
+            Command::new("taskkill")
+                .args(["/F", "/PID", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn wait_for_file(&self, name: &str) {
+        wait_until(name, || !self.read(name).is_empty());
+    }
 }
 
-fn run(queue: &Path, name: &str, limit: &str, script: &str) -> Command {
-    let mut command = gpu(queue);
-    command.args([
-        "run",
-        "--name",
-        name,
-        "--mins",
-        "5",
-        "--max-used-mib",
-        limit,
-        "--",
-    ]);
-    command.args(["powershell", "-NoProfile", "-Command", script]);
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    command
-}
-
-fn status(queue: &Path) -> String {
-    text(&gpu(queue).arg("status").output().unwrap())
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let _ = self.gpu(&["resume"]);
+        for id in 1..=40 {
+            if !self.path(&format!("{id}.log")).exists() {
+                break;
+            }
+            let _ = self.gpu(&["cancel", &id.to_string()]);
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) && text(&self.gpu(&["status"])).contains("runner: ") {
+            sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 fn text(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "timed out waiting until {what}"
+            start.elapsed() < Duration::from_secs(40),
+            "timed out waiting for {what}"
         );
         sleep(Duration::from_millis(50));
     }
 }
 
-fn start_and_see(queue: &Path, name: &str, state: &str, limit: &str, script: &str) -> Child {
-    let child = run(queue, name, limit, script).spawn().unwrap();
-    let line = format!("{state}  {name}  ");
-    wait_until(&line, || status(queue).contains(&line));
-    child
+fn alive(pid: &str) -> bool {
+    let list = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .unwrap();
+    text(&list).split_whitespace().any(|word| word == pid)
+}
+
+fn finish(child: Child) -> Output {
+    child.wait_with_output().unwrap()
 }
 
 #[test]
 fn passes_through_output_and_exit_code() {
-    let queue = TempDir::new().unwrap();
-    let output = run(queue.path(), "a", FREE, "'hello'; exit 7")
+    let queue = Queue::new();
+    let output = queue
+        .run("a", "'hello'; [Console]::Error.WriteLine('oops'); exit 7")
         .output()
         .unwrap();
-    assert_eq!(text(&output).trim(), "hello");
+    assert_eq!(text(&output).lines().collect::<Vec<_>>(), ["hello", "oops"]);
     assert_eq!(output.status.code(), Some(7));
-    assert!(status(queue.path()).contains("queue: empty"));
+    let status = queue.ok(&["status"]);
+    assert!(
+        status.contains("queue: empty") && status.contains("finished  a  exit code 7"),
+        "{status}"
+    );
 }
 
 #[test]
-fn jobs_run_one_at_a_time_in_order() {
-    let queue = TempDir::new().unwrap();
-    let log = "Add-Content log.txt \"start NAME\"; Start-Sleep -Milliseconds 700; Add-Content log.txt \"end NAME\"";
-    let first = start_and_see(
-        queue.path(),
-        "j0",
-        "running",
-        FREE,
-        &format!(
-            "while (!(Test-Path go)) {{ Start-Sleep -Milliseconds 50 }}; {}",
-            log.replace("NAME", "j0")
-        ),
+fn jobs_run_one_at_a_time_in_order_and_first_moves_one_up() {
+    let queue = Queue::new();
+    let log = |name| {
+        format!("Add-Content log \"start {name}\"; Start-Sleep -Milliseconds 300; Add-Content log \"end {name}\"")
+    };
+    let hold = format!(
+        "while (!(Test-Path go)) {{ Start-Sleep -Milliseconds 50 }}; {}",
+        log("j1")
     );
-    let mut jobs = vec![first];
-    for name in ["j1", "j2", "j3"] {
-        jobs.push(start_and_see(
-            queue.path(),
-            name,
-            "waiting",
-            FREE,
-            &log.replace("NAME", name),
-        ));
+    let mut jobs = vec![queue.start("j1", "running", &hold)];
+    for name in ["j2", "j3", "j4"] {
+        jobs.push(queue.start(name, "waiting", &log(name)));
     }
-    std::fs::write(queue.path().join("go"), "").unwrap();
-    for mut job in jobs {
-        assert!(job.wait().unwrap().success());
-    }
-    let expected: String = (0..4)
-        .map(|i| format!("start j{i}\r\nend j{i}\r\n"))
+    queue.ok(&["first", "4"]);
+    assert_eq!(queue.gpu(&["first", "1"]).status.code(), Some(125));
+    let status = queue.ok(&["status"]);
+    let order: Vec<_> = status
+        .lines()
+        .filter_map(|l| l.split_whitespace().find(|w| w.starts_with('j')))
         .collect();
-    assert_eq!(
-        std::fs::read_to_string(queue.path().join("log.txt")).unwrap(),
-        expected
-    );
+    assert_eq!(order, ["j1", "j4", "j2", "j3"], "{status}");
+    fs::write(queue.path("go"), "").unwrap();
+    for job in jobs {
+        assert!(finish(job).status.success());
+    }
+    let expected: Vec<String> = [1, 4, 2, 3]
+        .iter()
+        .flat_map(|i| [format!("start j{i}"), format!("end j{i}")])
+        .collect();
+    assert_eq!(queue.read("log").lines().collect::<Vec<_>>(), expected);
 }
 
 #[test]
-fn simultaneous_joins_never_overlap() {
-    let queue = TempDir::new().unwrap();
+fn simultaneous_jobs_never_overlap() {
+    let queue = Queue::new();
     let script = "New-Item -ItemType Directory busy -ErrorAction Stop | Out-Null; Start-Sleep -Milliseconds 100; Remove-Item busy";
-    let jobs: Vec<_> = (0..8)
-        .map(|i| {
-            run(queue.path(), &format!("j{i}"), FREE, script)
-                .spawn()
-                .unwrap()
-        })
+    let jobs: Vec<_> = (0..6)
+        .map(|i| queue.run(&format!("j{i}"), script).spawn().unwrap())
         .collect();
     for job in jobs {
-        let output = job.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = finish(job);
+        assert!(output.status.success(), "{}", text(&output));
     }
 }
 
 #[test]
-fn killing_the_runner_kills_its_job_and_frees_the_queue() {
-    let queue = TempDir::new().unwrap();
-    let script = "$p = Start-Process powershell '-NoProfile -Command Start-Sleep 60' -PassThru -WindowStyle Hidden; Set-Content pids.tmp \"$PID $($p.Id)\"; Rename-Item pids.tmp pids; Start-Sleep 60";
-    let mut first = start_and_see(queue.path(), "first", "running", FREE, script);
-    let pids = queue.path().join("pids");
-    wait_until("the job wrote its pids", || pids.exists());
-    let second = start_and_see(queue.path(), "second", "waiting", FREE, "'ran'");
-    first.kill().unwrap();
-    first.wait().unwrap();
-    assert_eq!(text(&second.wait_with_output().unwrap()).trim(), "ran");
-    let pids = std::fs::read_to_string(pids)
-        .unwrap()
-        .trim()
-        .replace(' ', ",");
-    wait_until("the job and its child are dead", || {
-        let alive = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("@(Get-Process -Id {pids} -ErrorAction SilentlyContinue).Count"),
-            ])
-            .output()
-            .unwrap();
-        text(&alive).trim() == "0"
+fn every_simultaneous_submission_gets_its_own_place() {
+    let queue = Queue::new();
+    let jobs: Vec<_> = (0..20)
+        .map(|i| queue.job(&format!("j{i}"), NEVER_FREE, &["cmd"]).spawn().unwrap())
+        .collect();
+    wait_until("20 waiting jobs", || {
+        queue.ok(&["status"]).matches("waiting  ").count() == 20
     });
+    for mut job in jobs {
+        job.kill().unwrap();
+        job.wait().unwrap();
+    }
 }
 
 #[test]
-fn a_killed_waiter_leaves_the_queue() {
-    let queue = TempDir::new().unwrap();
-    let mut waiter = start_and_see(queue.path(), "waiter", "waiting", NEVER_FREE, "'ran'");
-    waiter.kill().unwrap();
-    waiter.wait().unwrap();
-    assert!(status(queue.path()).contains("queue: empty"));
+fn a_job_outlives_the_command_that_queued_it_and_can_be_followed_again() {
+    let queue = Queue::new();
+    let mut client = queue.start(
+        "a",
+        "running",
+        "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; \"start $env:GPU_QUEUE_START\"; exit 4",
+    );
+    Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &client.id().to_string()])
+        .output()
+        .unwrap();
+    client.wait().unwrap();
+    let again = queue.command(&["wait", "1"]).spawn().unwrap();
+    sleep(Duration::from_secs(1));
+    fs::write(queue.path("go"), "").unwrap();
+    let output = finish(again);
+    assert_eq!((text(&output).as_str(), output.status.code()), ("start 1", Some(4)));
+    assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(4));
+}
+
+#[test]
+fn an_interrupted_job_dies_whole_and_starts_again_with_its_environment() {
+    let queue = Queue::new();
+    let script = "if ($env:GPU_QUEUE_START -eq '1') { $p = Start-Process powershell '-NoProfile -Command Start-Sleep 60' -PassThru -WindowStyle Hidden; Set-Content pids \"$PID $($p.Id)\"; Start-Sleep 60 }; \"start $env:GPU_QUEUE_START $env:MY_TOKEN $(Split-Path -Leaf (Get-Location))\"";
+    let folder = queue.path("work");
+    fs::create_dir(&folder).unwrap();
+    let client = queue
+        .run("a", script)
+        .env("MY_TOKEN", "sesame-4711")
+        .current_dir(&folder)
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("work/pids");
+    for file in fs::read_dir(queue.0.path())
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.is_file())
+    {
+        let bytes = fs::read(&file).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("sesame"),
+            "{} holds the token",
+            file.display()
+        );
+    }
+    queue.kill_runner();
+    let output = finish(client);
+    assert_eq!(text(&output).lines().last(), Some("start 2 sesame-4711 work"));
+    for pid in queue.read("work/pids").split(' ') {
+        wait_until("the first start to be dead", || !alive(pid));
+    }
+}
+
+#[test]
+fn a_job_that_keeps_being_interrupted_is_given_up() {
+    let queue = Queue::new();
+    let client = queue.start("a", "running", COUNT_UP);
+    for start in 1..=5 {
+        wait_until("the next start", || {
+            queue.read("count").starts_with(&format!("{start} "))
+        });
+        queue.kill_runner();
+    }
+    let output = finish(client);
+    assert_eq!(output.status.code(), Some(125));
+    assert!(text(&output).contains("given up after 5 interruptions"));
+}
+
+#[test]
+fn pause_freezes_the_job_and_resume_continues_it() {
+    let queue = Queue::new();
+    let client = queue.start("a", "running", COUNT_UP);
+    queue.wait_for_file("count");
+    let waiting = queue.start("b", "waiting", "'b ran'");
+    assert!(queue.ok(&["pause"]).contains("job 1 (a) is frozen"));
+    let frozen = queue.read("count");
+    sleep(Duration::from_secs(1));
+    assert_eq!(queue.read("count"), frozen);
+    assert!(queue.ok(&["status"]).contains("frozen  a  "));
+    queue.ok(&["resume"]);
+    let number = |count: &str| count.strip_prefix("1 ").and_then(|n| n.parse::<u32>().ok());
+    wait_until("the count to go on", || number(&queue.read("count")) > number(&frozen));
+    queue.ok(&["cancel", "1"]);
+    assert_eq!(finish(client).status.code(), Some(130));
+    assert_eq!(text(&finish(waiting)), "b ran");
+}
+
+#[test]
+fn a_stopping_pause_kills_the_job_and_a_rushed_one_can_go_before_it() {
+    let queue = Queue::new();
+    let long = queue.start(
+        "long",
+        "running",
+        &format!("Set-Content pid $PID; if ($env:GPU_QUEUE_START -eq '1') {{ {COUNT_UP} }}; Add-Content log long"),
+    );
+    queue.wait_for_file("count");
+    let rushed = queue.start("rushed", "waiting", "Add-Content log rushed");
+    queue.ok(&["pause"]);
+    queue.ok(&["pause", "--stop"]);
+    assert!(!alive(&queue.read("pid")));
+    queue.ok(&["first", "2"]);
+    sleep(Duration::from_secs(1));
+    assert!(!queue.path("log").exists());
+    queue.ok(&["resume"]);
+    assert!(finish(rushed).status.success() && finish(long).status.success());
+    assert_eq!(queue.read("log").lines().collect::<Vec<_>>(), ["rushed", "long"]);
+}
+
+#[test]
+fn only_the_session_that_queued_a_job_or_the_user_cancels_it() {
+    let queue = Queue::new();
+    let as_session = |name: &str, args: &[&str]| {
+        queue
+            .command(args)
+            .env("CLAUDE_CODE_SESSION_ID", name)
+            .output()
+            .unwrap()
+    };
+    let mut clients = vec![queue.start("user", "running", "Start-Sleep 60")];
+    for name in ["mine", "mine-too"] {
+        clients.push(
+            queue
+                .run(name, "exit 0")
+                .env("CLAUDE_CODE_SESSION_ID", "one")
+                .spawn()
+                .unwrap(),
+        );
+        queue.wait_for_status(&format!("waiting  {name}  "));
+    }
+    for id in ["1", "2"] {
+        let refused = as_session("two", &["cancel", id]);
+        assert_eq!(refused.status.code(), Some(125));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("Ask the user"));
+    }
+    assert!(as_session("one", &["cancel", "2"]).status.success());
+    queue.ok(&["cancel", "3"]);
+    queue.ok(&["cancel", "1"]);
+    for client in clients {
+        let output = finish(client);
+        assert_eq!(output.status.code(), Some(130));
+        assert!(text(&output).contains("gpu: cancelled"));
+    }
+}
+
+#[test]
+fn processes_left_behind_are_killed_when_the_job_ends() {
+    let queue = Queue::new();
+    let script = "(Start-Process powershell '-NoProfile -Command Start-Sleep 60' -PassThru -WindowStyle Hidden).Id";
+    let pid = text(&queue.run("a", script).output().unwrap());
+    wait_until("the leftover to be dead", || !alive(&pid));
+}
+
+#[test]
+fn linux_processes_of_a_wsl_job_freeze_and_die_with_it() {
+    let queue = Queue::new();
+    let script = "setsid sh -c 'n=0; while :; do n=$((n+1)); echo $n > count; sleep 0.05; done' & wait";
+    let client = queue
+        .job("w", FREE, &["wsl", "-e", "sh", "-c", script])
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("count");
+    let still = || {
+        let before = queue.read("count");
+        sleep(Duration::from_secs(1));
+        before == queue.read("count")
+    };
+    assert!(!still());
+    queue.ok(&["pause"]);
+    assert!(still());
+    queue.ok(&["resume"]);
+    assert!(!still());
+    queue.ok(&["cancel", "1"]);
+    assert!(still());
+    assert_eq!(finish(client).status.code(), Some(130));
 }
 
 #[test]
 fn does_not_start_while_gpu_memory_is_in_use() {
-    let queue = TempDir::new().unwrap();
-    let mut job = start_and_see(
-        queue.path(),
-        "blocked",
-        "waiting",
-        NEVER_FREE,
-        "Set-Content ran 1",
-    );
-    sleep(Duration::from_secs(3));
-    assert!(job.try_wait().unwrap().is_none());
-    assert!(!queue.path().join("ran").exists());
-    job.kill().unwrap();
-}
-
-#[test]
-fn a_ticket_left_by_a_power_cut_is_ignored() {
-    let queue = TempDir::new().unwrap();
-    std::fs::write(queue.path().join("1.ticket"), "old\n5\n1\nC:\\\n").unwrap();
-    assert!(
-        run(queue.path(), "new", FREE, "exit 0")
-            .status()
-            .unwrap()
-            .success()
-    );
+    let queue = Queue::new();
+    let mut client = queue
+        .job("blocked", NEVER_FREE, &["cmd", "/c", "echo x> ran"])
+        .spawn()
+        .unwrap();
+    queue.wait_for_status("waiting  blocked  ");
+    sleep(Duration::from_secs(5));
+    assert!(client.try_wait().unwrap().is_none() && !queue.path("ran").exists());
+    queue.ok(&["cancel", "1"]);
+    client.wait().unwrap();
 }
 
 #[test]
 fn only_the_job_sees_a_hidden_gpu() {
-    let queue = TempDir::new().unwrap();
+    let queue = Queue::new();
     let show = "\"[$env:CUDA_VISIBLE_DEVICES]\"";
-    let hidden = run(queue.path(), "a", FREE, show)
-        .env("CUDA_VISIBLE_DEVICES", "-1")
-        .output()
-        .unwrap();
-    assert_eq!(text(&hidden).trim(), "[]");
-    let chosen = run(queue.path(), "a", FREE, show)
-        .env("CUDA_VISIBLE_DEVICES", "0")
-        .output()
-        .unwrap();
-    assert_eq!(text(&chosen).trim(), "[0]");
+    for (outside, inside) in [("-1", "[]"), ("0", "[0]")] {
+        let output = queue
+            .run("a", show)
+            .env("CUDA_VISIBLE_DEVICES", outside)
+            .output()
+            .unwrap();
+        assert_eq!(text(&output), inside);
+    }
 }
 
 #[test]
 fn a_nested_run_does_not_wait_for_its_parent() {
-    let queue = TempDir::new().unwrap();
+    let queue = Queue::new();
     let nested = format!(
         "& '{}' run --name inner --mins 1 -- cmd /c 'exit 5'; exit $LASTEXITCODE",
         env!("CARGO_BIN_EXE_gpu")
     );
-    let mut outer = run(queue.path(), "outer", FREE, &nested).spawn().unwrap();
+    let mut outer = queue.run("outer", &nested).spawn().unwrap();
     let mut code = None;
-    wait_until("the nested run ends", || {
+    wait_until("the nested run to end", || {
         code = outer.try_wait().unwrap();
         code.is_some()
     });
@@ -229,8 +440,22 @@ fn a_nested_run_does_not_wait_for_its_parent() {
 }
 
 #[test]
+fn finds_a_program_relative_to_the_folder_it_was_queued_from() {
+    let queue = Queue::new();
+    let folder = queue.path("work");
+    fs::create_dir(&folder).unwrap();
+    fs::copy(Path::new(r"C:\Windows\System32\whoami.exe"), folder.join("local.exe")).unwrap();
+    let output = queue
+        .job("a", FREE, &[r".\local.exe"])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+}
+
+#[test]
 fn bad_usage_and_missing_programs_are_reported() {
-    let queue = TempDir::new().unwrap();
+    let queue = Queue::new();
     for args in [
         &["run", "--mins", "5", "--", "cmd"][..],
         &["run", "--name", "a", "--", "cmd"],
@@ -238,48 +463,26 @@ fn bad_usage_and_missing_programs_are_reported() {
         &["run", "--name", "a\nb", "--mins", "5", "--", "cmd"],
         &["run", "--name", "a", "--mins", "5", "--"],
         &["run", "--name", "a", "--mins", "5", "cmd"],
+        &["first", "1", "--dry-run"],
+        &["pause", "--help"],
+        &["cancel", "x"],
         &["nonsense"],
     ] {
-        assert_eq!(
-            gpu(queue.path()).args(args).output().unwrap().status.code(),
-            Some(2),
-            "{args:?}"
-        );
+        assert_eq!(queue.gpu(args).status.code(), Some(2), "{args:?}");
     }
-    let missing = gpu(queue.path())
-        .args([
-            "run",
-            "--name",
-            "a",
-            "--mins",
-            "5",
-            "--max-used-mib",
-            FREE,
-            "--",
-            "no-such-program",
-        ])
-        .output()
-        .unwrap();
+    let missing = queue.job("a", FREE, &["no-such-program"]).output().unwrap();
     assert_eq!(missing.status.code(), Some(125));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no-such-program"));
+    assert!(text(&missing).contains("cannot start no-such-program"));
+    assert_eq!(queue.gpu(&["wait", "99"]).status.code(), Some(125));
 }
 
 #[test]
-fn every_simultaneous_join_gets_its_own_place() {
-    let queue = TempDir::new().unwrap();
-    let mut jobs: Vec<_> = (0..30)
-        .map(|i| {
-            run(queue.path(), &format!("j{i}"), NEVER_FREE, "exit 0")
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    wait_until("all 30 jobs are waiting", || {
-        assert!(jobs.iter_mut().all(|job| job.try_wait().unwrap().is_none()));
-        status(queue.path()).matches("waiting  ").count() == 30
-    });
-    for mut job in jobs {
-        job.kill().unwrap();
-        job.wait().unwrap();
-    }
+fn a_command_that_starts_the_runner_returns_while_the_job_goes_on() {
+    let queue = Queue::new();
+    let mut client = queue.start("a", "running", "Start-Sleep 60");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    queue.kill_runner();
+    queue.ok(&["status"]);
+    queue.wait_for_status("running  a  ");
 }

@@ -15,11 +15,7 @@ pub fn read() -> Result<Gpu, String> {
         .output()
         .map_err(|e| format!("nvidia-smi did not start: {e}"))?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let fields: Vec<u64> = text
-        .trim()
-        .split(", ")
-        .filter_map(|f| f.parse().ok())
-        .collect();
+    let fields: Vec<u64> = text.trim().split(", ").filter_map(|f| f.parse().ok()).collect();
     match fields[..] {
         [used_mib, total_mib, busy_percent] if output.status.success() => Ok(Gpu {
             used_mib,
