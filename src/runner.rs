@@ -1,6 +1,6 @@
 //! The one background process that runs the jobs. It exists only while a job is unfinished.
 
-use crate::store::{DIR_VARIABLE, Job, Pause, Phase, State, Store, now};
+use crate::store::{DIR_VARIABLE, Environment, Job, Pause, Phase, State, Store, now};
 use crate::tree::Tree;
 use crate::{Result, vram, wsl};
 use std::env;
@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio, id};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
@@ -69,6 +69,8 @@ struct Active {
     id: u64,
     marker: String,
     tree: Tree,
+    /// Set once the runner itself ends the job, whose exit code then means nothing.
+    killed: bool,
 }
 
 pub fn run(store: &Store) -> Result<()> {
@@ -161,16 +163,22 @@ fn tick(
         return Ok(false);
     }
     if state.unfinished().is_empty() {
-        return store.update(|state| {
+        let saved = store.update(|state| {
             if !state.unfinished().is_empty() {
-                return Ok(false);
+                return Ok(());
             }
             set_sign_in_entry(false)?;
             state.runner_pid = None;
             // Released under the store's lock, so whoever queues the next job sees that no runner is left.
             *claim = None;
-            Ok(true)
+            Ok(())
         });
+        // Without its claim it must end even if the save failed, or a second runner would work beside it.
+        return if claim.is_none() {
+            Ok(true)
+        } else {
+            saved.map(|()| false)
+        };
     }
     if state.pause.is_some() || memory_checked.is_some_and(|at| at.elapsed() < MEMORY_CHECK_EVERY) {
         return Ok(false);
@@ -187,8 +195,13 @@ fn tick(
 }
 
 fn start(store: &Store, id: u64) -> Result<Option<Active>> {
-    // Opened first: while another program holds the log, the job stays in line.
+    // Opened first: while another program holds one of these files, the job stays in line.
     let mut log = store.log(id)?;
+    let environment = store.environment(id);
+    if environment.as_ref().is_err_and(is_held_by_another_program) {
+        environment?;
+        return Ok(None);
+    }
     let job = store.update(|state: &mut State| {
         if state.pause.is_some() || state.next_waiting().is_none_or(|next| next.id != id) {
             return Ok(None);
@@ -206,11 +219,12 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
     if job.starts > 1 {
         writeln!(log, "gpu: start {} of this job", job.starts)?;
     }
-    match launch(store, &job, log) {
+    match launch(store, &job, log, environment) {
         Ok(tree) => Ok(Some(Active {
             id,
             marker: job.marker,
             tree,
+            killed: false,
         })),
         Err(error) => {
             store.finish(id, GIVEN_UP, Some(&format!("cannot start {}: {error}", job.command[0])))?;
@@ -219,17 +233,22 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
     }
 }
 
-fn launch(store: &Store, job: &Job, log: File) -> Result<Tree> {
-    let mut environment = store.environment(job.id)?;
+fn is_held_by_another_program(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+}
+
+fn launch(store: &Store, job: &Job, log: File, environment: std::io::Result<Environment>) -> Result<Tree> {
+    let mut environment = environment.map_err(|e| format!("cannot read its saved environment: {e}"))?;
     environment.insert(MARKER.into(), job.marker.clone());
     environment.insert(START_COUNT.into(), job.starts.to_string());
-    let given = environment.remove("WSLENV").unwrap_or_default();
+    let given = take(&mut environment, "WSLENV").unwrap_or_default();
     let mut shared_with_wsl = vec![MARKER, START_COUNT];
     shared_with_wsl.extend(given.split(':').filter(|entry| !entry.is_empty()));
-    if environment.get(HIDE_GPU).is_some_and(|value| value == "-1") {
-        environment.remove(HIDE_GPU);
+    match take(&mut environment, HIDE_GPU) {
         // WSL sets a variable that is listed but missing to empty text, which hides the GPU as well.
-        shared_with_wsl.retain(|entry| entry.split('/').next() != Some(HIDE_GPU));
+        Some(value) if value == "-1" => shared_with_wsl.retain(|entry| entry.split('/').next() != Some(HIDE_GPU)),
+        Some(value) => _ = environment.insert(HIDE_GPU.into(), value),
+        None => {}
     }
     environment.insert("WSLENV".into(), shared_with_wsl.join(":"));
     let errors = log.try_clone()?;
@@ -245,6 +264,12 @@ fn launch(store: &Store, job: &Job, log: File) -> Result<Tree> {
     Ok(tree?)
 }
 
+/// Windows ignores case in the names of environment variables.
+fn take(environment: &mut Environment, name: &str) -> Option<String> {
+    let name = environment.keys().find(|key| key.eq_ignore_ascii_case(name))?.clone();
+    environment.remove(&name)
+}
+
 /// Empties `active` once the job is no longer running.
 fn supervise(store: &Store, active: &mut Option<Active>) -> Result<()> {
     let Some(running) = active else { return Ok(()) };
@@ -255,7 +280,9 @@ fn supervise(store: &Store, active: &mut Option<Active>) -> Result<()> {
         *active = None;
         return Err(format!("job {id} was stopped because it is no longer in the queue").into());
     };
-    if let Some(code) = running.tree.exit_code()? {
+    if !running.killed
+        && let Some(code) = running.tree.exit_code()?
+    {
         // Windows ends the job's processes during a shutdown; the job is then unfinished, not failed.
         if code != 0 && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
             return Ok(());
@@ -268,21 +295,27 @@ fn supervise(store: &Store, active: &mut Option<Active>) -> Result<()> {
     let Phase::Running { frozen_at, cancel, .. } = job.phase else {
         return Err(format!("job {id} is running but not marked so").into());
     };
-    if cancel {
+    if cancel || running.killed || state.pause == Some(Pause::Stop) {
+        running.killed = true;
         running.tree.kill()?;
+        // The cancel may have come while the job was being killed, so it is read again here.
+        let cancelled = store.update(|state| {
+            let job = state.job(id)?;
+            let cancelled = matches!(job.phase, Phase::Running { cancel: true, .. });
+            if !cancelled {
+                job.phase = Phase::Waiting;
+            }
+            Ok(cancelled)
+        })?;
+        if cancelled {
+            store.finish(id, CANCELLED, Some("cancelled"))?;
+        } else {
+            store.note(id, "stopped by gpu pause --stop; gpu resume starts it again");
+        }
         *active = None;
-        return store.finish(id, CANCELLED, Some("cancelled"));
+        return Ok(());
     }
     match state.pause {
-        Some(Pause::Stop) => {
-            running.tree.kill()?;
-            *active = None;
-            store.note(id, "stopped by gpu pause --stop; gpu resume starts it again");
-            store.update(|state| {
-                state.job(id)?.phase = Phase::Waiting;
-                Ok(())
-            })?;
-        }
         Some(Pause::Freeze) if frozen_at.is_none() => {
             running.tree.freeze()?;
             mark_frozen(store, id)?;

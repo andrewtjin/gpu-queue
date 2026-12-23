@@ -623,6 +623,30 @@ fn hold(path: &Path) -> fs::File {
         .unwrap()
 }
 
+/// Opens a file the way a program does that lets nobody else open it.
+fn lock_out(path: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+/// Starts a job, asks for a stopping pause, and returns once the job is dead but the pause may still be under way.
+fn kill_by_pause(queue: &Queue) -> (Child, Child) {
+    let script =
+        "$f = [IO.File]::Open(\"$PWD\\busy\", 'Create', 'Write', 'None'); Add-Content starts x; Start-Sleep 60";
+    let client = queue.start("a", "running", script);
+    queue.wait_for_file("starts");
+    let pause = queue.command(&["pause", "--stop"]).spawn().unwrap();
+    while fs::File::open(queue.path("busy")).is_err() {
+        sleep(Duration::from_millis(2));
+    }
+    (client, pause)
+}
+
 fn edit_state(queue: &Queue, change: impl FnOnce(&mut serde_json::Value)) {
     let mut state = serde_json::from_str(&queue.read("state.json")).unwrap();
     change(&mut state);
@@ -752,4 +776,76 @@ fn a_job_marked_running_without_a_process_is_started_again() {
         (text(&a).as_str(), a.status.code(), b.status.code()),
         ("start 1", Some(0), Some(0))
     );
+}
+
+#[test]
+fn a_failed_write_as_the_queue_empties_does_not_lead_to_two_runners() {
+    let queue = Queue::new();
+    let first = queue.run("a", "exit 0").spawn().unwrap();
+    wait_until("the first job to finish", || {
+        queue.read("state.json").contains("Finished")
+    });
+    let held = lock_out(&queue.path("state.new"));
+    sleep(Duration::from_millis(700));
+    drop(held);
+    let second = queue
+        .run("b", "Add-Content starts $env:GPU_QUEUE_START; Start-Sleep 4")
+        .spawn()
+        .unwrap();
+    assert!(finish(second).status.success());
+    assert_eq!(queue.read("starts"), "1");
+    finish(first);
+}
+
+#[test]
+fn a_cancel_during_a_stopping_pause_is_kept() {
+    let queue = Queue::new();
+    let (client, pause) = kill_by_pause(&queue);
+    queue.ok(&["cancel", "1"]);
+    assert!(finish(pause).status.success());
+    queue.ok(&["resume"]);
+    assert_eq!(finish(client).status.code(), Some(130));
+    assert_eq!(queue.read("starts"), "x");
+}
+
+#[test]
+fn a_stopping_pause_is_no_interruption_even_if_a_write_fails() {
+    let queue = Queue::new();
+    let (client, pause) = kill_by_pause(&queue);
+    let held = hold(&queue.path("state.json"));
+    sleep(Duration::from_millis(1500));
+    drop(held);
+    assert!(finish(pause).status.success());
+    assert!(queue.ok(&["status"]).contains("waiting  a  "));
+    assert!(queue.read("state.json").contains("\"interruptions\": 0"));
+    queue.ok(&["cancel", "1"]);
+    finish(client);
+}
+
+#[test]
+fn a_job_waits_while_its_saved_environment_is_held_but_not_if_it_is_gone() {
+    let queue = Queue::new();
+    queue.ok(&["pause"]);
+    let held_back = queue.start("a", "waiting", "exit 7");
+    let hopeless = queue.start("b", "waiting", "exit 7");
+    fs::remove_file(queue.path("2.env")).unwrap();
+    let held = lock_out(&queue.path("1.env"));
+    queue.ok(&["resume"]);
+    sleep(Duration::from_secs(2));
+    assert!(queue.ok(&["status"]).contains("waiting  a  "));
+    drop(held);
+    assert_eq!(finish(held_back).status.code(), Some(7));
+    let hopeless = finish(hopeless);
+    assert_eq!(hopeless.status.code(), Some(125));
+    assert!(text(&hopeless).contains("saved environment"), "{}", text(&hopeless));
+}
+
+#[test]
+fn environment_names_are_found_in_any_case() {
+    let queue = Queue::new();
+    let show = "echo $GPU_QUEUE_START $OTHER ${CUDA_VISIBLE_DEVICES-unset}";
+    let mut job = queue.job("w", FREE, &["wsl", "-e", "sh", "-c", show]);
+    job.env_remove("WSLENV").env("Wslenv", "OTHER:CUDA_VISIBLE_DEVICES");
+    job.env("OTHER", "kept").env("Cuda_Visible_Devices", "-1");
+    assert_eq!(text(&job.output().unwrap()), "1 kept unset");
 }

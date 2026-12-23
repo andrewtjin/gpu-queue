@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DIR_VARIABLE: &str = "GPU_QUEUE_DIR";
 const FINISHED_JOBS_KEPT: usize = 100;
 
+pub type Environment = BTreeMap<String, String>;
+
 pub struct Request {
     pub name: String,
     pub mins: u64,
@@ -132,7 +134,7 @@ impl Store {
     }
 
     pub fn submit(&self, request: Request) -> Result<u64> {
-        let mut environment = BTreeMap::new();
+        let mut environment = Environment::new();
         for (name, value) in std::env::vars_os() {
             let (Ok(name), Ok(value)) = (name.clone().into_string(), value.into_string()) else {
                 return Err(format!("environment variable {name:?} is not valid Unicode").into());
@@ -163,10 +165,8 @@ impl Store {
         })
     }
 
-    pub fn environment(&self, id: u64) -> Result<BTreeMap<String, String>> {
-        let path = self.environment_path(id);
-        let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let bytes = secret::unprotect(&bytes)?;
+    pub fn environment(&self, id: u64) -> std::io::Result<Environment> {
+        let bytes = secret::unprotect(&fs::read(self.environment_path(id))?)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
