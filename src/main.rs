@@ -21,7 +21,7 @@ One queue for this machine's NVIDIA GPU. Jobs run one at a time, first come firs
   gpu resume
 
 run queues COMMAND, follows its output and exits with its exit code. The job starts when its
-turn comes and GPU memory in use is below M MiB (default 1500). N is your estimate in whole
+turn comes and GPU memory in use is below M MiB (default 2500). N is your estimate in whole
 minutes; it is shown to others and not enforced. The job belongs to a background runner, so
 it continues if the gpu run command is stopped; gpu cancel stops it. Whatever COMMAND started
 is killed when COMMAND exits. For WSL: gpu run ... -- wsl -e COMMAND
@@ -37,7 +37,7 @@ Agents: first, pause and resume affect other sessions' jobs, so ask the user bef
 
 Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130 cancelled.";
 
-const DEFAULT_MAX_USED_MIB: u64 = 1500;
+const DEFAULT_MAX_USED_MIB: u64 = 2500;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

@@ -43,13 +43,13 @@ fn follow_from(store: &Store, id: u64, offset: u64) -> Result<i32> {
     loop {
         runner::ensure(store)?;
         let mut state = store.read()?;
-        let phase = state.job(id)?.phase.clone();
+        let job = state.job(id)?.clone();
         copy(&mut log, &mut stdout())?;
         stdout().flush()?;
-        if let Phase::Finished { code } = phase {
+        if let Phase::Finished { code } = job.phase {
             return Ok(code);
         }
-        let message = progress(&state, id, &phase);
+        let message = progress(&state, &job);
         if message != last {
             eprintln!("gpu: {message}");
             last = message;
@@ -58,15 +58,23 @@ fn follow_from(store: &Store, id: u64, offset: u64) -> Result<i32> {
     }
 }
 
-fn progress(state: &State, id: u64, phase: &Phase) -> String {
-    let ahead: Vec<&Job> = state.unfinished().into_iter().take_while(|job| job.id != id).collect();
-    match (phase, ahead.first()) {
+fn progress(state: &State, job: &Job) -> String {
+    let ahead: Vec<&Job> = state
+        .unfinished()
+        .into_iter()
+        .take_while(|other| other.id != job.id)
+        .collect();
+    match (&job.phase, ahead.first()) {
         (Phase::Running { frozen_at: Some(_), .. }, _) => "paused, frozen in place".into(),
         (Phase::Running { .. }, _) => "running".into(),
         _ if state.pause.is_some() => "waiting; the queue is paused until gpu resume".into(),
         (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), first.name),
-        (_, None) => "first in line, starts when enough GPU memory is free".into(),
+        (_, None) => format!("first in line, {}", starts_when(job)),
     }
+}
+
+fn starts_when(job: &Job) -> String {
+    format!("starts when less than {} MiB of GPU memory is in use", job.max_used_mib)
 }
 
 pub fn cancel(store: &Store, id: u64) -> Result<i32> {
@@ -178,14 +186,12 @@ pub fn status(store: &Store) -> Result<i32> {
                 )
             }
             _ => {
-                let start = match state.pause {
-                    Some(_) => "after gpu resume".to_string(),
-                    None => format!("in ~{wait_mins} min"),
+                let starts = match state.pause {
+                    Some(_) => "starts after gpu resume".to_string(),
+                    None if state.unfinished()[0].id == job.id => starts_when(job),
+                    None => format!("starts in ~{wait_mins} min"),
                 };
-                (
-                    format!("waiting  {}  ~{} min, starts {start}", job.name, job.mins),
-                    job.mins,
-                )
+                (format!("waiting  {}  ~{} min, {starts}", job.name, job.mins), job.mins)
             }
         };
         println!("{:>4}  {what}  {}", job.id, job.dir.display());

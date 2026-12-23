@@ -571,3 +571,26 @@ fn linux_processes_of_an_interrupted_job_are_dead_before_it_starts_again() {
     assert_eq!(finish(client).status.code(), Some(0));
     assert_eq!(queue.read("starts").lines().count(), 2);
 }
+
+#[test]
+fn a_wsl_job_sees_a_gpu_that_is_hidden_from_wsl_too() {
+    let queue = Queue::new();
+    let show = "echo ${CUDA_VISIBLE_DEVICES-unset} $OTHER";
+    for shared in ["CUDA_VISIBLE_DEVICES:OTHER", "OTHER:CUDA_VISIBLE_DEVICES/u"] {
+        let mut job = queue.job("w", FREE, &["wsl", "-e", "sh", "-c", show]);
+        job.env("CUDA_VISIBLE_DEVICES", "-1")
+            .env("OTHER", "kept")
+            .env("WSLENV", shared);
+        assert_eq!(text(&job.output().unwrap()), "unset kept");
+    }
+}
+
+#[test]
+fn a_job_held_back_by_gpu_memory_says_so() {
+    let queue = Queue::new();
+    let client = queue.job("a", NEVER_FREE, &["cmd"]).spawn().unwrap();
+    queue.wait_for_status("waiting  a  ~5 min, starts when less than 0 MiB of GPU memory is in use");
+    queue.ok(&["cancel", "1"]);
+    let output = finish(client);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("starts when less than 0 MiB of GPU memory is in use"));
+}

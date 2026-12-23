@@ -212,13 +212,17 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
 
 fn launch(store: &Store, job: &Job) -> Result<Tree> {
     let mut environment = store.environment(job.id)?;
-    if environment.get(HIDE_GPU).is_some_and(|value| value == "-1") {
-        environment.remove(HIDE_GPU);
-    }
     environment.insert(MARKER.into(), job.marker.clone());
     environment.insert(START_COUNT.into(), job.starts.to_string());
-    let shared_with_wsl = environment.entry("WSLENV".into()).or_default();
-    *shared_with_wsl = format!("{MARKER}:{START_COUNT}:{shared_with_wsl}");
+    let given = environment.remove("WSLENV").unwrap_or_default();
+    let mut shared_with_wsl = vec![MARKER, START_COUNT];
+    shared_with_wsl.extend(given.split(':').filter(|entry| !entry.is_empty()));
+    if environment.get(HIDE_GPU).is_some_and(|value| value == "-1") {
+        environment.remove(HIDE_GPU);
+        // WSL sets a variable that is listed but missing to empty text, which hides the GPU as well.
+        shared_with_wsl.retain(|entry| entry.split('/').next() != Some(HIDE_GPU));
+    }
+    environment.insert("WSLENV".into(), shared_with_wsl.join(":"));
     let log = store.log(job.id)?;
     // Windows looks up a relative program path from the folder of the process that starts it.
     env::set_current_dir(&job.dir).map_err(|e| format!("cannot enter {}: {e}", job.dir.display()))?;
