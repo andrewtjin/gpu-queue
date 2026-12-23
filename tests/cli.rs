@@ -849,3 +849,58 @@ fn environment_names_are_found_in_any_case() {
     job.env("OTHER", "kept").env("Cuda_Visible_Devices", "-1");
     assert_eq!(text(&job.output().unwrap()), "1 kept unset");
 }
+
+#[test]
+fn a_wsl_job_freezes_when_wsl_is_set_to_print_utf_8() {
+    let queue = Queue::new();
+    let script = "n=0; while :; do n=$((n+1)); echo $n > count; sleep 0.05; done";
+    let client = queue
+        .job("w", FREE, &["wsl", "-e", "sh", "-c", script])
+        .env("WSL_UTF8", "1")
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("count");
+    queue.ok(&["pause"]);
+    let frozen = queue.read("count");
+    sleep(Duration::from_secs(1));
+    assert_eq!(queue.read("count"), frozen);
+    queue.ok(&["cancel", "1"]);
+    finish(client);
+}
+
+#[test]
+fn a_pause_replaced_by_another_command_returns() {
+    let queue = Queue::new();
+    let client = queue.start("a", "running", "Start-Sleep 60");
+    for (mode, replacement) in [("Stop", "resume"), ("Stop", "pause"), ("Freeze", "resume")] {
+        let args: &[&str] = if mode == "Stop" {
+            &["pause", "--stop"]
+        } else {
+            &["pause"]
+        };
+        let pause = queue.command(args).spawn().unwrap();
+        while !queue.read("state.json").contains(&format!("\"pause\": \"{mode}\"")) {
+            sleep(Duration::from_millis(1));
+        }
+        queue.ok(&[replacement]);
+        let start = Instant::now();
+        finish(pause);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{mode} replaced by {replacement}"
+        );
+        queue.ok(&["resume"]);
+        queue.wait_for_status("running  a  ");
+    }
+    queue.ok(&["cancel", "1"]);
+    finish(client);
+}
+
+#[test]
+fn status_names_no_runner_that_is_gone() {
+    let queue = Queue::new();
+    assert!(queue.run("a", "exit 0").output().unwrap().status.success());
+    wait_until("the runner to end", || queue.runner_pid().is_none());
+    edit_state(&queue, |state| state["runner_pid"] = 4.into());
+    assert_eq!(queue.runner_pid(), None);
+}

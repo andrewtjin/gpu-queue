@@ -131,15 +131,11 @@ pub fn first(store: &Store, id: u64) -> Result<i32> {
 }
 
 pub fn pause(store: &Store, how: Pause) -> Result<i32> {
-    store.update(|state| {
-        state.pause = Some(how);
-        Ok(())
-    })?;
-    let state = wait_for_runner(store, |state| {
-        Ok(state.jobs.iter().all(|job| match job.phase {
+    let state = set_pause(store, Some(how), |state| {
+        state.jobs.iter().all(|job| match job.phase {
             Phase::Running { frozen_at, .. } => frozen_at.is_some() && how == Pause::Freeze,
             _ => true,
-        }))
+        })
     })?;
     say!("paused; nothing starts until gpu resume");
     if let Some(job) = state.jobs.iter().find(|job| matches!(job.phase, Phase::Running { .. })) {
@@ -154,18 +150,27 @@ pub fn pause(store: &Store, how: Pause) -> Result<i32> {
 }
 
 pub fn resume(store: &Store) -> Result<i32> {
-    store.update(|state| {
-        state.pause = None;
-        Ok(())
-    })?;
-    wait_for_runner(store, |state| {
-        Ok(state
+    set_pause(store, None, |state| {
+        state
             .jobs
             .iter()
-            .all(|job| !matches!(job.phase, Phase::Running { frozen_at: Some(_), .. })))
+            .all(|job| !matches!(job.phase, Phase::Running { frozen_at: Some(_), .. }))
     })?;
     say!("resumed");
     Ok(0)
+}
+
+/// Returns once the runner has acted on it, or fails if another command changes the pause first.
+fn set_pause(store: &Store, pause: Option<Pause>, acted: impl Fn(&State) -> bool) -> Result<State> {
+    store.update(|state| {
+        state.pause = pause;
+        Ok(())
+    })?;
+    let state = wait_for_runner(store, |state| Ok(state.pause != pause || acted(state)))?;
+    if state.pause != pause {
+        return Err("another pause or resume came right after this one and replaced it; see gpu status".into());
+    }
+    Ok(state)
 }
 
 fn wait_for_runner(store: &Store, done: impl Fn(&mut State) -> Result<bool>) -> Result<State> {
@@ -183,7 +188,9 @@ pub fn status(store: &Store) -> Result<i32> {
     runner::ensure(store)?;
     let state = store.read()?;
     print_gpu();
-    if let Some(pid) = state.runner_pid {
+    if let Some(pid) = state.runner_pid
+        && store.claim_runner()?.is_none()
+    {
         say!("runner: pid {pid}");
     }
     match state.pause {

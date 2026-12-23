@@ -33,6 +33,8 @@ pub fn signal(marker: &str, signal: &str) {
 fn running_distributions() -> Vec<String> {
     let Ok(output) = Command::new("wsl")
         .args(["-l", "--running", "-q"])
+        // With it set, the list is not the UTF-16 read below.
+        .env_remove("WSL_UTF8")
         .stdin(Stdio::null())
         .output()
     else {
