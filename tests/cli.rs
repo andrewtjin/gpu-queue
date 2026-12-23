@@ -486,3 +486,88 @@ fn a_command_that_starts_the_runner_returns_while_the_job_goes_on() {
     queue.ok(&["status"]);
     queue.wait_for_status("running  a  ");
 }
+
+#[test]
+fn cancelling_after_the_runner_died_does_not_start_the_job_again() {
+    let queue = Queue::new();
+    let mut client = queue.start("a", "running", "Add-Content starts x; Start-Sleep 20");
+    queue.wait_for_file("starts");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    queue.kill_runner();
+    queue.ok(&["cancel", "1"]);
+    assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(130));
+    assert_eq!(queue.read("starts"), "x");
+}
+
+#[test]
+fn output_of_git_bash_programs_is_kept() {
+    let queue = Queue::new();
+    let bash = r"C:\Program Files\Git\usr\bin\bash.exe";
+    let output = queue
+        .job(
+            "a",
+            FREE,
+            &[bash, "-c", "echo one; echo two >&2; /usr/bin/echo three; exit 3"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(text(&output).lines().collect::<Vec<_>>(), ["one", "two", "three"]);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn time_spent_frozen_does_not_count_as_run_time() {
+    let queue = Queue::new();
+    let running = queue.start("a", "running", "Start-Sleep 60");
+    let waiting = queue.start("b", "waiting", "exit 0");
+    queue.ok(&["pause"]);
+    assert!(
+        queue
+            .ok(&["status"])
+            .contains("waiting  b  ~5 min, starts after gpu resume")
+    );
+    let mut state: serde_json::Value = serde_json::from_str(&queue.read("state.json")).unwrap();
+    let phase = &mut state["jobs"][0]["phase"]["Running"];
+    let started = phase["since"].as_u64().unwrap();
+    phase["since"] = (started - 600).into();
+    phase["frozen_at"] = (started - 530).into();
+    fs::write(queue.path("state.json"), state.to_string()).unwrap();
+    assert!(queue.ok(&["status"]).contains("frozen  a  1 of ~5 min"));
+    queue.ok(&["resume"]);
+    assert!(queue.ok(&["status"]).contains("running  a  1 of ~5 min"));
+    queue.ok(&["cancel", "1"]);
+    assert_eq!(finish(running).status.code(), Some(130));
+    assert!(finish(waiting).status.success());
+}
+
+#[test]
+fn a_missing_folder_is_named_as_the_reason() {
+    let queue = Queue::new();
+    let folder = queue.path("gone");
+    fs::create_dir(&folder).unwrap();
+    queue.ok(&["pause"]);
+    let mut client = queue.run("a", "exit 0").current_dir(&folder).spawn().unwrap();
+    queue.wait_for_status("waiting  a  ");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    wait_until("the folder to be deletable", || fs::remove_dir(&folder).is_ok());
+    queue.ok(&["resume"]);
+    assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(125));
+    let log = queue.read("1.log");
+    assert!(log.contains("cannot enter") && log.contains("gone"), "{log}");
+}
+
+#[test]
+fn linux_processes_of_an_interrupted_job_are_dead_before_it_starts_again() {
+    let queue = Queue::new();
+    let script = "echo x >> starts; if [ $GPU_QUEUE_START = 1 ]; then setsid sh -c 'n=0; while :; do n=$((n+1)); echo $n > count; sleep 0.05; done' & wait; fi; a=$(cat count); sleep 1; [ $a = $(cat count) ]";
+    let client = queue
+        .job("w", FREE, &["wsl", "-e", "sh", "-c", script])
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("count");
+    queue.kill_runner();
+    assert_eq!(finish(client).status.code(), Some(0));
+    assert_eq!(queue.read("starts").lines().count(), 2);
+}

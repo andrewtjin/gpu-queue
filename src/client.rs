@@ -61,7 +61,7 @@ fn follow_from(store: &Store, id: u64, offset: u64) -> Result<i32> {
 fn progress(state: &State, id: u64, phase: &Phase) -> String {
     let ahead: Vec<&Job> = state.unfinished().into_iter().take_while(|job| job.id != id).collect();
     match (phase, ahead.first()) {
-        (Phase::Running { frozen: true, .. }, _) => "paused, frozen in place".into(),
+        (Phase::Running { frozen_at: Some(_), .. }, _) => "paused, frozen in place".into(),
         (Phase::Running { .. }, _) => "running".into(),
         _ if state.pause.is_some() => "waiting; the queue is paused until gpu resume".into(),
         (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), first.name),
@@ -91,7 +91,10 @@ pub fn cancel(store: &Store, id: u64) -> Result<i32> {
     if was_waiting {
         store.finish(id, CANCELLED, Some("cancelled"))?;
     }
-    wait_for_runner(store, |state| Ok(state.job(id)?.is_finished()))?;
+    let mut state = wait_for_runner(store, |state| Ok(state.job(id)?.is_finished()))?;
+    if state.job(id)?.phase != (Phase::Finished { code: CANCELLED }) {
+        return Err(format!("job {id} finished before it could be cancelled").into());
+    }
     println!("job {id} is cancelled");
     Ok(0)
 }
@@ -109,7 +112,7 @@ pub fn pause(store: &Store, how: Pause) -> Result<i32> {
     })?;
     let state = wait_for_runner(store, |state| {
         Ok(state.jobs.iter().all(|job| match job.phase {
-            Phase::Running { frozen, .. } => frozen && how == Pause::Freeze,
+            Phase::Running { frozen_at, .. } => frozen_at.is_some() && how == Pause::Freeze,
             _ => true,
         }))
     })?;
@@ -133,7 +136,7 @@ pub fn resume(store: &Store) -> Result<i32> {
         Ok(state
             .jobs
             .iter()
-            .all(|job| !matches!(job.phase, Phase::Running { frozen: true, .. })))
+            .all(|job| !matches!(job.phase, Phase::Running { frozen_at: Some(_), .. })))
     })?;
     println!("resumed");
     Ok(0)
@@ -166,18 +169,24 @@ pub fn status(store: &Store) -> Result<i32> {
     let mut wait_mins = 0;
     for job in state.unfinished() {
         let (what, left) = match job.phase {
-            Phase::Running { since, frozen, .. } => {
-                let elapsed = now().saturating_sub(since) / 60;
-                let what = if frozen { "frozen" } else { "running" };
+            Phase::Running { since, frozen_at, .. } => {
+                let elapsed = frozen_at.unwrap_or_else(now).saturating_sub(since) / 60;
+                let what = if frozen_at.is_some() { "frozen" } else { "running" };
                 (
                     format!("{what}  {}  {elapsed} of ~{} min", job.name, job.mins),
                     job.mins.saturating_sub(elapsed),
                 )
             }
-            _ => (
-                format!("waiting  {}  ~{} min, starts in ~{wait_mins} min", job.name, job.mins),
-                job.mins,
-            ),
+            _ => {
+                let start = match state.pause {
+                    Some(_) => "after gpu resume".to_string(),
+                    None => format!("in ~{wait_mins} min"),
+                };
+                (
+                    format!("waiting  {}  ~{} min, starts {start}", job.name, job.mins),
+                    job.mins,
+                )
+            }
         };
         println!("{:>4}  {what}  {}", job.id, job.dir.display());
         wait_mins += left;

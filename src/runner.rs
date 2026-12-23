@@ -2,7 +2,7 @@
 
 use crate::store::{DIR_VARIABLE, Job, Pause, Phase, State, Store, now};
 use crate::tree::Tree;
-use crate::{Result, vram};
+use crate::{Result, vram, wsl};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -111,26 +111,34 @@ fn claim(store: &Store) -> Result<Option<File>> {
 
 /// A job still marked as running belonged to a runner that died, in a reboot or a crash.
 fn recover(store: &Store) -> Result<()> {
-    let given_up = store.update(|state| {
+    for job in store.read()?.unfinished() {
+        if matches!(job.phase, Phase::Running { .. }) {
+            // Windows ended the job's own processes with the runner, but not the Linux ones.
+            wsl::signal(&job.marker, "KILL");
+        }
+    }
+    let ended = store.update(|state| {
         state.runner_pid = Some(id());
-        let mut given_up = Vec::new();
+        let mut ended = Vec::new();
         for job in &mut state.jobs {
-            if matches!(job.phase, Phase::Running { .. }) {
-                job.phase = Phase::Waiting;
-                job.interruptions += 1;
-                if job.interruptions >= MOST_INTERRUPTIONS {
-                    given_up.push(job.id);
-                }
+            let Phase::Running { cancel, .. } = job.phase else {
+                continue;
+            };
+            if cancel {
+                ended.push((job.id, CANCELLED, "cancelled".to_string()));
+                continue;
+            }
+            job.phase = Phase::Waiting;
+            job.interruptions += 1;
+            if job.interruptions >= MOST_INTERRUPTIONS {
+                let note = format!("given up after {MOST_INTERRUPTIONS} interruptions");
+                ended.push((job.id, GIVEN_UP, note));
             }
         }
-        Ok(given_up)
+        Ok(ended)
     })?;
-    for id in given_up {
-        store.finish(
-            id,
-            GIVEN_UP,
-            Some(&format!("given up after {MOST_INTERRUPTIONS} interruptions")),
-        )?;
+    for (id, code, note) in ended {
+        store.finish(id, code, Some(&note))?;
     }
     Ok(())
 }
@@ -184,7 +192,7 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
         job.starts += 1;
         job.phase = Phase::Running {
             since: now(),
-            frozen: false,
+            frozen_at: None,
             cancel: false,
         };
         Ok(Some(job.clone()))
@@ -213,7 +221,7 @@ fn launch(store: &Store, job: &Job) -> Result<Tree> {
     *shared_with_wsl = format!("{MARKER}:{START_COUNT}:{shared_with_wsl}");
     let log = store.log(job.id)?;
     // Windows looks up a relative program path from the folder of the process that starts it.
-    env::set_current_dir(&job.dir)?;
+    env::set_current_dir(&job.dir).map_err(|e| format!("cannot enter {}: {e}", job.dir.display()))?;
     let mut command = Command::new(&job.command[0]);
     command.args(&job.command[1..]).env_clear().envs(environment);
     command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
@@ -236,7 +244,7 @@ fn supervise(store: &Store, active: &mut Active) -> Result<bool> {
     }
     let mut state = store.read()?;
     let pause = state.pause;
-    let Phase::Running { frozen, cancel, .. } = state.job(id)?.phase else {
+    let Phase::Running { frozen_at, cancel, .. } = state.job(id)?.phase else {
         return Err(format!("job {id} is running but not marked so").into());
     };
     if cancel {
@@ -254,23 +262,33 @@ fn supervise(store: &Store, active: &mut Active) -> Result<bool> {
             })?;
             return Ok(false);
         }
-        Some(Pause::Freeze) if !frozen => {
+        Some(Pause::Freeze) if frozen_at.is_none() => {
             active.tree.freeze()?;
-            set_frozen(store, id, true)?;
+            mark_frozen(store, id)?;
         }
-        None if frozen => {
+        None if frozen_at.is_some() => {
             active.tree.thaw();
-            set_frozen(store, id, false)?;
+            mark_thawed(store, id)?;
         }
         _ => {}
     }
     Ok(true)
 }
 
-fn set_frozen(store: &Store, id: u64, value: bool) -> Result<()> {
+fn mark_frozen(store: &Store, id: u64) -> Result<()> {
     store.update(|state| {
-        if let Phase::Running { frozen, .. } = &mut state.job(id)?.phase {
-            *frozen = value;
+        if let Phase::Running { frozen_at, .. } = &mut state.job(id)?.phase {
+            *frozen_at = Some(now());
+        }
+        Ok(())
+    })
+}
+
+/// Moves the job's start forward by the time it was frozen, so that time is not counted as run time.
+fn mark_thawed(store: &Store, id: u64) -> Result<()> {
+    store.update(|state| {
+        if let Phase::Running { since, frozen_at, .. } = &mut state.job(id)?.phase {
+            *since += frozen_at.take().map_or(0, |at| now().saturating_sub(at));
         }
         Ok(())
     })

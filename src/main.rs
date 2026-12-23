@@ -33,6 +33,8 @@ start and higher on later ones. After 5 interruptions the job is given up.
 pause keeps the job's progress and its GPU memory. pause --stop frees the memory: the job is
 stopped, and resume starts it again as after a reboot.
 
+Agents: first, pause and resume affect other sessions' jobs, so ask the user before using them.
+
 Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130 cancelled.";
 
 const DEFAULT_MAX_USED_MIB: u64 = 1500;
