@@ -1,4 +1,20 @@
+/// Prints a line, and goes on if nobody reads it any more.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+
+macro_rules! tell {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
 mod client;
+mod input;
 mod runner;
 mod secret;
 mod store;
@@ -23,8 +39,9 @@ One queue for this machine's NVIDIA GPU. Jobs run one at a time, first come firs
 run queues COMMAND, follows its output and exits with its exit code. The job starts when its
 turn comes and GPU memory in use is below M MiB (default 2500). N is your estimate in whole
 minutes; it is shown to others and not enforced. The job belongs to a background runner, so
-it continues if the gpu run command is stopped; gpu cancel stops it. Whatever COMMAND started
-is killed when COMMAND exits. For WSL: gpu run ... -- wsl -e COMMAND
+it continues if the gpu run command is stopped; gpu cancel stops it. COMMAND gets no input;
+give it a file instead. Whatever COMMAND started is killed when COMMAND exits, except a
+detached Linux process with a cleared environment. For WSL: gpu run ... -- wsl -e COMMAND
 
 After a reboot or a crash, an unfinished job is started again from its first line once you
 sign in, so COMMAND should resume from its own checkpoint. GPU_QUEUE_START is 1 on the first
@@ -44,7 +61,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     exit(dispatch(&args).unwrap_or_else(|error| {
-        eprintln!("gpu: {error}");
+        tell!("gpu: {error}");
         125
     }));
 }
@@ -52,7 +69,7 @@ fn main() {
 fn dispatch(args: &[String]) -> Result<i32> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     if matches!(words[..], ["help" | "--help" | "-h"]) {
-        println!("{USAGE}");
+        say!("{USAGE}");
         return Ok(0);
     }
     let store = Store::open()?;
@@ -75,7 +92,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
 }
 
 fn usage_error(message: &str) -> ! {
-    eprintln!("gpu: {message}\n\n{USAGE}");
+    tell!("gpu: {message}\n\n{USAGE}");
     exit(2)
 }
 

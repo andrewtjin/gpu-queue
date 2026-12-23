@@ -164,35 +164,48 @@ impl Store {
     }
 
     pub fn environment(&self, id: u64) -> Result<BTreeMap<String, String>> {
-        let bytes = secret::unprotect(&fs::read(self.environment_path(id))?)?;
+        let path = self.environment_path(id);
+        let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = secret::unprotect(&bytes)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Ends a job. `note` goes to its log, where whoever follows it will see it.
     pub fn finish(&self, id: u64, code: i32, note: Option<&str>) -> Result<()> {
         if let Some(note) = note {
-            self.note(id, note)?;
+            self.note(id, note);
         }
-        self.update(|state| {
+        let dropped = self.update(|state| {
             state.job(id)?.phase = Phase::Finished { code };
-            let mut finished: Vec<u64> = state.jobs.iter().filter(|j| j.is_finished()).map(|j| j.id).collect();
-            finished.sort_unstable();
-            let excess = finished.len().saturating_sub(FINISHED_JOBS_KEPT);
-            for old in &finished[..excess] {
-                remove_if_there(&self.log_path(*old))?;
-            }
-            state.jobs.retain(|job| !finished[..excess].contains(&job.id));
-            remove_if_there(&self.environment_path(id))
-        })
+            // Finished jobs stay in the order they ended, so the oldest are dropped first.
+            state.jobs.sort_by_key(|job| job.id == id);
+            let finished: Vec<u64> = state.jobs.iter().filter(|j| j.is_finished()).map(|j| j.id).collect();
+            let dropped = finished[..finished.len().saturating_sub(FINISHED_JOBS_KEPT)].to_vec();
+            state.jobs.retain(|job| !dropped.contains(&job.id));
+            Ok(dropped)
+        })?;
+        // Another program may hold one of these files; a leftover is harmless.
+        let _ = fs::remove_file(self.environment_path(id));
+        for old in dropped {
+            let _ = fs::remove_file(self.log_path(old));
+        }
+        Ok(())
     }
 
-    pub fn note(&self, id: u64, note: &str) -> Result<()> {
-        Ok(writeln!(self.log(id)?, "gpu: {note}")?)
+    /// Without its note a job must still be able to end, so a failure is ignored.
+    pub fn note(&self, id: u64, note: &str) {
+        if let Ok(mut log) = self.log(id) {
+            let _ = writeln!(log, "gpu: {note}");
+        }
     }
 
     pub fn log(&self, id: u64) -> Result<File> {
         // Git Bash programs cannot write to a handle opened for appending only.
-        let mut log = OpenOptions::new().write(true).open(self.log_path(id))?;
+        let mut log = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.log_path(id))?;
         log.seek(SeekFrom::End(0))?;
         Ok(log)
     }
@@ -230,8 +243,9 @@ impl Store {
     }
 
     fn load(&self) -> Result<State> {
-        match fs::read(self.dir.join("state.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        let path = self.dir.join("state.json");
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))?),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(State::default()),
             Err(error) => Err(error.into()),
         }
@@ -252,11 +266,4 @@ fn nanos() -> u128 {
 
 fn since_epoch() -> std::time::Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
-}
-
-fn remove_if_there(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
 }

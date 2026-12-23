@@ -2,9 +2,9 @@
 
 use crate::runner::{self, CANCELLED, MARKER};
 use crate::store::{Job, Pause, Phase, Request, State, Store, now, session};
-use crate::{Result, vram};
+use crate::{Result, input, vram};
 use std::fs::File;
-use std::io::{Write, copy, stdout};
+use std::io::{Read, Write, stdout};
 use std::process::Command;
 use std::thread::sleep;
 use std::time::Duration;
@@ -22,8 +22,13 @@ pub fn run(store: &Store, request: Request) -> Result<i32> {
             .map_err(|e| format!("cannot start {program}: {e}"))?;
         return Ok(status.code().unwrap_or(runner::GIVEN_UP));
     }
+    if input::is_waiting()? {
+        tell!("gpu: a queued job gets no input, so nothing was queued; put it in a file that COMMAND reads");
+        return Ok(2);
+    }
     let id = store.submit(request)?;
-    eprintln!(
+    runner::ensure(store)?;
+    tell!(
         "gpu: job {id} queued. It continues if this command stops; gpu wait {id} follows it again, gpu cancel {id} stops it"
     );
     follow_from(store, id, 0)
@@ -32,7 +37,7 @@ pub fn run(store: &Store, request: Request) -> Result<i32> {
 pub fn follow(store: &Store, id: u64) -> Result<i32> {
     store.read()?.job(id)?;
     let path = store.log_path(id);
-    eprintln!("gpu: output so far is in {}", path.display());
+    tell!("gpu: output so far is in {}", path.display());
     follow_from(store, id, path.metadata()?.len())
 }
 
@@ -44,17 +49,29 @@ fn follow_from(store: &Store, id: u64, offset: u64) -> Result<i32> {
         runner::ensure(store)?;
         let mut state = store.read()?;
         let job = state.job(id)?.clone();
-        copy(&mut log, &mut stdout())?;
-        stdout().flush()?;
+        pass_on(&mut log)?;
         if let Phase::Finished { code } = job.phase {
             return Ok(code);
         }
         let message = progress(&state, &job);
         if message != last {
-            eprintln!("gpu: {message}");
+            tell!("gpu: {message}");
             last = message;
         }
         sleep(POLL);
+    }
+}
+
+fn pass_on(log: &mut File) -> Result<()> {
+    let mut chunk = [0; 65536];
+    loop {
+        let length = log.read(&mut chunk)?;
+        // A reader such as head may be gone; the job's exit code is still to be returned.
+        let _ = stdout().write_all(&chunk[..length]);
+        if length == 0 {
+            let _ = stdout().flush();
+            return Ok(());
+        }
     }
 }
 
@@ -103,13 +120,13 @@ pub fn cancel(store: &Store, id: u64) -> Result<i32> {
     if state.job(id)?.phase != (Phase::Finished { code: CANCELLED }) {
         return Err(format!("job {id} finished before it could be cancelled").into());
     }
-    println!("job {id} is cancelled");
+    say!("job {id} is cancelled");
     Ok(0)
 }
 
 pub fn first(store: &Store, id: u64) -> Result<i32> {
     store.update(|state| state.move_to_front(id))?;
-    println!("job {id} is next");
+    say!("job {id} is next");
     Ok(0)
 }
 
@@ -124,11 +141,12 @@ pub fn pause(store: &Store, how: Pause) -> Result<i32> {
             _ => true,
         }))
     })?;
-    println!("paused; nothing starts until gpu resume");
+    say!("paused; nothing starts until gpu resume");
     if let Some(job) = state.jobs.iter().find(|job| matches!(job.phase, Phase::Running { .. })) {
-        println!(
+        say!(
             "job {} ({}) is frozen and keeps its GPU memory; gpu pause --stop frees it",
-            job.id, job.name
+            job.id,
+            job.name
         );
     }
     print_gpu();
@@ -146,7 +164,7 @@ pub fn resume(store: &Store) -> Result<i32> {
             .iter()
             .all(|job| !matches!(job.phase, Phase::Running { frozen_at: Some(_), .. })))
     })?;
-    println!("resumed");
+    say!("resumed");
     Ok(0)
 }
 
@@ -166,12 +184,12 @@ pub fn status(store: &Store) -> Result<i32> {
     let state = store.read()?;
     print_gpu();
     if let Some(pid) = state.runner_pid {
-        println!("runner: pid {pid}");
+        say!("runner: pid {pid}");
     }
     match state.pause {
-        Some(Pause::Freeze) => println!("queue: paused until gpu resume"),
-        Some(Pause::Stop) => println!("queue: paused until gpu resume, running job stopped"),
-        None if state.unfinished().is_empty() => println!("queue: empty"),
+        Some(Pause::Freeze) => say!("queue: paused until gpu resume"),
+        Some(Pause::Stop) => say!("queue: paused until gpu resume, running job stopped"),
+        None if state.unfinished().is_empty() => say!("queue: empty"),
         None => {}
     }
     let mut wait_mins = 0;
@@ -194,10 +212,10 @@ pub fn status(store: &Store) -> Result<i32> {
                 (format!("waiting  {}  ~{} min, {starts}", job.name, job.mins), job.mins)
             }
         };
-        println!("{:>4}  {what}  {}", job.id, job.dir.display());
+        say!("{:>4}  {what}  {}", job.id, job.dir.display());
         wait_mins += left;
     }
-    let mut finished: Vec<(&Job, i32)> = state
+    let finished: Vec<(&Job, i32)> = state
         .jobs
         .iter()
         .filter_map(|job| match job.phase {
@@ -205,9 +223,8 @@ pub fn status(store: &Store) -> Result<i32> {
             _ => None,
         })
         .collect();
-    finished.sort_by_key(|(job, _)| job.id);
     for (job, code) in finished.iter().rev().take(FINISHED_JOBS_SHOWN) {
-        println!(
+        say!(
             "{:>4}  finished  {}  exit code {code}  {}",
             job.id,
             job.name,
@@ -219,10 +236,12 @@ pub fn status(store: &Store) -> Result<i32> {
 
 fn print_gpu() {
     match vram::read() {
-        Ok(gpu) => println!(
+        Ok(gpu) => say!(
             "GPU: {} of {} MiB used, {}% busy",
-            gpu.used_mib, gpu.total_mib, gpu.busy_percent
+            gpu.used_mib,
+            gpu.total_mib,
+            gpu.busy_percent
         ),
-        Err(error) => println!("GPU: {error}"),
+        Err(error) => say!("GPU: {error}"),
     }
 }

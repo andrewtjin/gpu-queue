@@ -2,12 +2,16 @@
 //! A memory limit no card reaches means "free"; a limit of 0 means "never free".
 
 use std::fs;
+use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::thread::sleep;
+use std::sync::mpsc;
+use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+const LONGEST_WAIT: Duration = Duration::from_secs(40);
 const FREE: &str = "4000000";
 const NEVER_FREE: &str = "0";
 const COUNT_UP: &str =
@@ -29,12 +33,15 @@ impl Queue {
         command.args(args).current_dir(self.0.path());
         command.env("GPU_QUEUE_DIR", self.0.path());
         command.env_remove("GPU_QUEUE_JOB").env_remove("CLAUDE_CODE_SESSION_ID");
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         command
     }
 
     fn gpu(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        finish(self.command(args).spawn().unwrap())
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -100,15 +107,18 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        let _ = self.gpu(&["resume"]);
+        let gpu = |args: &[&str]| finish_in_time(self.command(args).spawn().unwrap());
+        gpu(&["resume"]);
         for id in 1..=40 {
             if !self.path(&format!("{id}.log")).exists() {
                 break;
             }
-            let _ = self.gpu(&["cancel", &id.to_string()]);
+            gpu(&["cancel", &id.to_string()]);
         }
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(10) && text(&self.gpu(&["status"])).contains("runner: ") {
+        while start.elapsed() < Duration::from_secs(10)
+            && gpu(&["status"]).is_some_and(|status| text(&status).contains("runner: "))
+        {
             sleep(Duration::from_millis(50));
         }
     }
@@ -121,10 +131,7 @@ fn text(output: &Output) -> String {
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(
-            start.elapsed() < Duration::from_secs(40),
-            "timed out waiting for {what}"
-        );
+        assert!(start.elapsed() < LONGEST_WAIT, "timed out waiting for {what}");
         sleep(Duration::from_millis(50));
     }
 }
@@ -138,7 +145,18 @@ fn alive(pid: &str) -> bool {
 }
 
 fn finish(child: Child) -> Output {
-    child.wait_with_output().unwrap()
+    finish_in_time(child).expect("the command did not end in time")
+}
+
+fn finish_in_time(child: Child) -> Option<Output> {
+    let pid = child.id().to_string();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || send.send(child.wait_with_output().unwrap()));
+    let output = receive.recv_timeout(LONGEST_WAIT).ok();
+    if output.is_none() {
+        Command::new("taskkill").args(["/F", "/PID", &pid]).output().unwrap();
+    }
+    output
 }
 
 #[test]
@@ -593,4 +611,145 @@ fn a_job_held_back_by_gpu_memory_says_so() {
     queue.ok(&["cancel", "1"]);
     let output = finish(client);
     assert!(String::from_utf8_lossy(&output.stderr).contains("starts when less than 0 MiB of GPU memory is in use"));
+}
+
+/// Opens a file the way a program does that lets others only read it.
+fn hold(path: &Path) -> fs::File {
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .unwrap()
+}
+
+fn edit_state(queue: &Queue, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut state = serde_json::from_str(&queue.read("state.json")).unwrap();
+    change(&mut state);
+    fs::write(queue.path("state.json"), state.to_string()).unwrap();
+}
+
+#[test]
+fn a_job_whose_log_is_held_by_another_program_waits_and_nothing_runs_beside_it() {
+    let queue = Queue::new();
+    queue.ok(&["pause"]);
+    let script = "New-Item -ItemType Directory busy -ErrorAction Stop | Out-Null; Start-Sleep -Milliseconds 300; Remove-Item busy; Add-Content log $env:GPU_QUEUE_START";
+    let jobs = [queue.start("a", "waiting", script), queue.start("b", "waiting", script)];
+    let held = hold(&queue.path("1.log"));
+    queue.ok(&["resume"]);
+    sleep(Duration::from_secs(3));
+    let status = queue.ok(&["status"]);
+    assert!(
+        status.contains("waiting  a  ") && status.contains("waiting  b  "),
+        "{status}"
+    );
+    drop(held);
+    for job in jobs {
+        assert!(finish(job).status.success());
+    }
+    assert_eq!(queue.read("log").lines().collect::<Vec<_>>(), ["1", "1"]);
+}
+
+#[test]
+fn a_job_whose_log_was_deleted_still_starts_stops_and_cancels() {
+    let queue = Queue::new();
+    queue.ok(&["pause"]);
+    let client = queue.start("a", "waiting", COUNT_UP);
+    fs::remove_file(queue.path("1.log")).unwrap();
+    queue.ok(&["resume"]);
+    wait_until("start 1", || queue.read("count").starts_with("1 "));
+    fs::remove_file(queue.path("1.log")).unwrap();
+    queue.ok(&["pause", "--stop"]);
+    assert!(queue.ok(&["status"]).contains("waiting  a  "));
+    queue.ok(&["resume"]);
+    wait_until("start 2", || queue.read("count").starts_with("2 "));
+    fs::remove_file(queue.path("1.log")).unwrap();
+    queue.ok(&["cancel", "1"]);
+    assert_eq!(finish(client).status.code(), Some(130));
+}
+
+#[test]
+fn a_job_from_a_deleted_queue_is_stopped_and_does_not_end_a_new_one() {
+    let queue = Queue::new();
+    let old = queue.start("old", "running", "Set-Content pid $PID; Start-Sleep 60");
+    queue.wait_for_file("pid");
+    fs::remove_file(queue.path("state.json")).unwrap();
+    let new = queue.run("new", "Start-Sleep 2; 'new ran'; exit 7").output().unwrap();
+    assert_eq!((text(&new).as_str(), new.status.code()), ("new ran", Some(7)));
+    assert!(!alive(&queue.read("pid")));
+    finish(old);
+}
+
+#[test]
+fn a_job_that_ends_after_a_hundred_later_ones_keeps_its_exit_code() {
+    let queue = Queue::new();
+    assert!(queue.run("first", "exit 0").output().unwrap().status.success());
+    queue.ok(&["pause"]);
+    let client = queue.start("late", "waiting", "exit 7");
+    edit_state(&queue, |state| {
+        for id in 3..=102 {
+            let mut job = state["jobs"][0].clone();
+            job["id"] = id.into();
+            state["jobs"].as_array_mut().unwrap().push(job);
+        }
+        state["last_id"] = 102.into();
+    });
+    let _held = hold(&queue.path("1.log"));
+    queue.ok(&["resume"]);
+    assert_eq!(finish(client).status.code(), Some(7));
+    assert_eq!(queue.gpu(&["wait", "2"]).status.code(), Some(7));
+}
+
+#[test]
+fn piped_input_is_refused_and_a_job_reads_end_of_input() {
+    let queue = Queue::new();
+    let mut client = queue
+        .job("a", FREE, &["python", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(100));
+    client.stdin.take().unwrap().write_all(b"print(1)").unwrap();
+    let output = finish(client);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("put it in a file"));
+    fs::write(queue.path("input"), "print(1)").unwrap();
+    let from_file = queue
+        .job("a", FREE, &["python", "-"])
+        .stdin(fs::File::open(queue.path("input")).unwrap())
+        .output();
+    assert_eq!(from_file.unwrap().status.code(), Some(2));
+    let script = "import sys; print(sys.stdin.isatty(), repr(sys.stdin.read()))";
+    let empty = queue.job("a", FREE, &["python", "-c", script]).output().unwrap();
+    assert_eq!(text(&empty), "False ''");
+}
+
+#[test]
+fn a_reader_that_leaves_early_changes_nothing() {
+    let queue = Queue::new();
+    let mut client = queue.run("a", "'x'; Start-Sleep 1; 'y'; exit 7").spawn().unwrap();
+    drop((client.stdout.take(), client.stderr.take()));
+    assert_eq!(client.wait().unwrap().code(), Some(7));
+    let mut pause = queue.command(&["pause"]).spawn().unwrap();
+    drop(pause.stdout.take());
+    assert!(pause.wait().unwrap().success());
+}
+
+#[test]
+fn a_job_marked_running_without_a_process_is_started_again() {
+    let queue = Queue::new();
+    queue.ok(&["pause"]);
+    let jobs = [
+        queue.start("a", "waiting", "\"start $env:GPU_QUEUE_START\""),
+        queue.start("b", "waiting", "exit 0"),
+    ];
+    edit_state(&queue, |state| {
+        state["jobs"][0]["phase"] = serde_json::json!({"Running": {"since": 1, "frozen_at": null, "cancel": false}});
+    });
+    queue.ok(&["resume"]);
+    let [a, b] = jobs.map(finish);
+    assert_eq!(
+        (text(&a).as_str(), a.status.code(), b.status.code()),
+        ("start 1", Some(0), Some(0))
+    );
 }

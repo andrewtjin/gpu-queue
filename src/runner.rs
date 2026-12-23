@@ -5,7 +5,7 @@ use crate::tree::Tree;
 use crate::{Result, vram, wsl};
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Write, pipe};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio, id};
 use std::thread::sleep;
@@ -67,6 +67,7 @@ fn hidden(argument: &str, flags: u32) -> Result<Command> {
 
 struct Active {
     id: u64,
+    marker: String,
     tree: Tree,
 }
 
@@ -109,7 +110,7 @@ fn claim(store: &Store) -> Result<Option<File>> {
     Ok(None)
 }
 
-/// A job still marked as running belonged to a runner that died, in a reboot or a crash.
+/// A job marked as running that this runner does not have was cut off by a reboot, a crash or a failed write.
 fn recover(store: &Store) -> Result<()> {
     for job in store.read()?.unfinished() {
         if matches!(job.phase, Phase::Running { .. }) {
@@ -150,13 +151,15 @@ fn tick(
     memory_checked: &mut Option<Instant>,
     claim: &mut Option<File>,
 ) -> Result<bool> {
-    if let Some(running) = active {
-        if !supervise(store, running)? {
-            *active = None;
-        }
+    if active.is_some() {
+        supervise(store, active)?;
         return Ok(false);
     }
     let mut state = store.read()?;
+    if state.jobs.iter().any(|job| matches!(job.phase, Phase::Running { .. })) {
+        recover(store)?;
+        return Ok(false);
+    }
     if state.unfinished().is_empty() {
         return store.update(|state| {
             if !state.unfinished().is_empty() {
@@ -184,6 +187,8 @@ fn tick(
 }
 
 fn start(store: &Store, id: u64) -> Result<Option<Active>> {
+    // Opened first: while another program holds the log, the job stays in line.
+    let mut log = store.log(id)?;
     let job = store.update(|state: &mut State| {
         if state.pause.is_some() || state.next_waiting().is_none_or(|next| next.id != id) {
             return Ok(None);
@@ -199,10 +204,14 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
     })?;
     let Some(job) = job else { return Ok(None) };
     if job.starts > 1 {
-        store.note(id, &format!("start {} of this job", job.starts))?;
+        writeln!(log, "gpu: start {} of this job", job.starts)?;
     }
-    match launch(store, &job) {
-        Ok(tree) => Ok(Some(Active { id, tree })),
+    match launch(store, &job, log) {
+        Ok(tree) => Ok(Some(Active {
+            id,
+            marker: job.marker,
+            tree,
+        })),
         Err(error) => {
             store.finish(id, GIVEN_UP, Some(&format!("cannot start {}: {error}", job.command[0])))?;
             Ok(None)
@@ -210,7 +219,7 @@ fn start(store: &Store, id: u64) -> Result<Option<Active>> {
     }
 }
 
-fn launch(store: &Store, job: &Job) -> Result<Tree> {
+fn launch(store: &Store, job: &Job, log: File) -> Result<Tree> {
     let mut environment = store.environment(job.id)?;
     environment.insert(MARKER.into(), job.marker.clone());
     environment.insert(START_COUNT.into(), job.starts.to_string());
@@ -223,60 +232,68 @@ fn launch(store: &Store, job: &Job) -> Result<Tree> {
         shared_with_wsl.retain(|entry| entry.split('/').next() != Some(HIDE_GPU));
     }
     environment.insert("WSLENV".into(), shared_with_wsl.join(":"));
-    let log = store.log(job.id)?;
+    let errors = log.try_clone()?;
+    // Programs take the NUL device for a console; a pipe with no writer reads as end of input.
+    let (input, _) = pipe()?;
     // Windows looks up a relative program path from the folder of the process that starts it.
     env::set_current_dir(&job.dir).map_err(|e| format!("cannot enter {}: {e}", job.dir.display()))?;
     let mut command = Command::new(&job.command[0]);
     command.args(&job.command[1..]).env_clear().envs(environment);
-    command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+    command.stdin(input).stdout(log).stderr(errors);
     let tree = Tree::start(&mut command, &job.marker);
     env::set_current_dir(&store.dir)?;
     Ok(tree?)
 }
 
-/// Returns false once the job is no longer running.
-fn supervise(store: &Store, active: &mut Active) -> Result<bool> {
-    let id = active.id;
-    if let Some(code) = active.tree.exit_code()? {
+/// Empties `active` once the job is no longer running.
+fn supervise(store: &Store, active: &mut Option<Active>) -> Result<()> {
+    let Some(running) = active else { return Ok(()) };
+    let id = running.id;
+    let state = store.read()?;
+    let Some(job) = state.jobs.iter().find(|job| job.marker == running.marker) else {
+        running.tree.kill()?;
+        *active = None;
+        return Err(format!("job {id} was stopped because it is no longer in the queue").into());
+    };
+    if let Some(code) = running.tree.exit_code()? {
         // Windows ends the job's processes during a shutdown; the job is then unfinished, not failed.
         if code != 0 && unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 {
-            return Ok(true);
+            return Ok(());
         }
-        active.tree.kill()?;
+        running.tree.kill()?;
         store.finish(id, code, None)?;
-        return Ok(false);
+        *active = None;
+        return Ok(());
     }
-    let mut state = store.read()?;
-    let pause = state.pause;
-    let Phase::Running { frozen_at, cancel, .. } = state.job(id)?.phase else {
+    let Phase::Running { frozen_at, cancel, .. } = job.phase else {
         return Err(format!("job {id} is running but not marked so").into());
     };
     if cancel {
-        active.tree.kill()?;
-        store.finish(id, CANCELLED, Some("cancelled"))?;
-        return Ok(false);
+        running.tree.kill()?;
+        *active = None;
+        return store.finish(id, CANCELLED, Some("cancelled"));
     }
-    match pause {
+    match state.pause {
         Some(Pause::Stop) => {
-            active.tree.kill()?;
-            store.note(id, "stopped by gpu pause --stop; gpu resume starts it again")?;
+            running.tree.kill()?;
+            *active = None;
+            store.note(id, "stopped by gpu pause --stop; gpu resume starts it again");
             store.update(|state| {
                 state.job(id)?.phase = Phase::Waiting;
                 Ok(())
             })?;
-            return Ok(false);
         }
         Some(Pause::Freeze) if frozen_at.is_none() => {
-            active.tree.freeze()?;
+            running.tree.freeze()?;
             mark_frozen(store, id)?;
         }
         None if frozen_at.is_some() => {
-            active.tree.thaw();
+            running.tree.thaw();
             mark_thawed(store, id)?;
         }
         _ => {}
     }
-    Ok(true)
+    Ok(())
 }
 
 fn mark_frozen(store: &Store, id: u64) -> Result<()> {
