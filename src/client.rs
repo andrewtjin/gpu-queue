@@ -217,7 +217,14 @@ pub fn cancel(store: &Store, id: u64) -> Result<i32> {
 }
 
 pub fn first(store: &Store, id: u64) -> Result<i32> {
-    store.update(|state| state.move_to_front(id))?;
+    let registered = registered(store);
+    store.update(|state| {
+        let needed = state.job(id)?.gpus;
+        if needed > registered {
+            return Err(format!("job {id} cannot start: {}", too_few(needed, registered)).into());
+        }
+        state.move_to_front(id)
+    })?;
     say!("job {id} is next");
     Ok(0)
 }

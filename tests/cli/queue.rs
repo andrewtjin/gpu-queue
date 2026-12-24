@@ -27,12 +27,14 @@ impl Queue {
         fs::write(queue.path("job.py"), include_str!("job.py")).unwrap();
         fs::write(
             queue.path("nvidia-smi.cmd"),
-            "@if exist \"%GPU_QUEUE_DIR%\\hang\" ping -n 20 127.0.0.1 >nul\r\n@type \"%GPU_QUEUE_DIR%\\cards.csv\"\r\n",
+            "@if exist \"%GPU_QUEUE_DIR%\\hang\" ping -n 20 127.0.0.1 >nul\r\n@type \"%GPU_QUEUE_DIR%\\cards.csv\"\r\n\
+             @if exist \"%GPU_QUEUE_DIR%\\slow\" (echo x>\"%GPU_QUEUE_DIR%\\asked\" & ping -n 3 127.0.0.1 >nul)\r\n",
         )
         .unwrap();
         fs::write(
             queue.path("nvidia-smi.sh"),
-            "#!/bin/sh\n[ -e \"$GPU_QUEUE_DIR/hang\" ] && sleep 20\ncat \"$GPU_QUEUE_DIR/cards.csv\"\n",
+            "#!/bin/sh\n[ -e \"$GPU_QUEUE_DIR/hang\" ] && sleep 20\ncat \"$GPU_QUEUE_DIR/cards.csv\"\n\
+             if [ -e \"$GPU_QUEUE_DIR/slow\" ]; then echo x > \"$GPU_QUEUE_DIR/asked\"; sleep 2; fi\n",
         )
         .unwrap();
         #[cfg(unix)]

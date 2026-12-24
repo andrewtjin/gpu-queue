@@ -810,6 +810,9 @@ fn a_waiting_job_that_needs_more_gpus_than_are_left_says_so() {
     let reason = "cannot start: it needs 2 GPUs, and gpu setup registered 1";
     wait_for_message(&mut client, reason);
     assert!(queue.ok(&["status"]).contains(reason));
+    let refused = queue.gpu(&["first", "1"]);
+    assert_eq!(refused.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("job 1 cannot start: it needs 2 GPUs"));
     assert!(queue.run("behind", "pass").finished().status.success());
     queue.ok(&["cancel", "1"]);
     finish(client);
@@ -887,6 +890,46 @@ fn a_queue_of_another_version_is_called_that() {
         error.contains("another version") && error.contains("state.json"),
         "{error}"
     );
+}
+
+#[test]
+fn a_runner_that_cannot_read_the_queue_leaves_it_to_the_version_that_can() {
+    let queue = Queue::new();
+    fs::write(queue.path("state.json"), r#"{"last_id": 1, "jobs": [{"id": 1}]}"#).unwrap();
+    queue.ok(&["start-runner"]);
+    queue.wait_for_file("runner.log");
+    sleep(Duration::from_secs(1));
+    let is_held = queue.is_locked("runner.lock");
+    fs::remove_file(queue.path("state.json")).unwrap();
+    assert!(!is_held);
+}
+
+#[test]
+fn a_job_does_not_start_on_the_free_memory_of_before_a_pause() {
+    let queue = Queue::new();
+    fs::write(queue.path("slow"), "").unwrap();
+    let mut client = queue.run("a", "pass").spawn().unwrap();
+    queue.wait_for_file("asked");
+    queue.ok(&["pause"]);
+    fs::remove_file(queue.path("slow")).unwrap();
+    queue.set_cards(&["0, GPU-a, 7000, 8000, 90, Test GPU"]);
+    sleep(Duration::from_secs(2));
+    queue.ok(&["resume"]);
+    sleep(Duration::from_secs(3));
+    assert!(client.try_wait().unwrap().is_none());
+    queue.set_cards(&[CARD]);
+    assert!(finish(client).status.success());
+}
+
+#[test]
+fn a_job_gets_a_gpu_that_is_still_registered_when_it_starts() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    fs::write(queue.path("slow"), "").unwrap();
+    let client = queue.run("a", SHOW_GPUS).spawn().unwrap();
+    queue.wait_for_file("asked");
+    fs::remove_file(queue.path("slow")).unwrap();
+    assert!(queue.setup(&["--only", "1"]).finished().status.success());
+    assert_eq!(text(&finish(client)), "1 PCI_BUS_ID");
 }
 
 #[test]

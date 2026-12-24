@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 /// What other programs may use on a free GPU beyond what they used during the setup.
 const MARGIN_MIB: u64 = 2000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Devices {
     nvidia_smi: PathBuf,
     /// Whether the computer has more than one GPU, registered or not. One that fails can drop off the list.
@@ -17,7 +17,7 @@ pub struct Devices {
     pub gpus: Vec<Registered>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Registered {
     pub uuid: String,
     /// The GPU is free while less than this is in use. None if it does not report its memory use, as

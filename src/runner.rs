@@ -64,6 +64,11 @@ pub fn run(store: &Store) -> Result<()> {
     let Some(claim) = claim(store)? else {
         return Ok(());
     };
+    if let Err(error) = store.read() {
+        // The claim would keep out the runner of the version that can read it.
+        note_fault(store, &error.to_string());
+        return Ok(());
+    }
     let mut claim = Some(claim);
     #[cfg(target_os = "linux")]
     system::catch_end_signal();
@@ -105,30 +110,25 @@ fn note_fault(store: &Store, fault: &str) {
     }
 }
 
-/// None if it failed.
-type Reading = Option<(Devices, Vec<Gpu>)>;
-
 /// Reads the GPUs in a thread, because nvidia-smi can hang and the running jobs must be looked after.
 #[derive(Default)]
 struct MemoryCheck {
-    thread: Option<JoinHandle<Reading>>,
+    thread: Option<JoinHandle<Option<Vec<Gpu>>>>,
     last: Option<Instant>,
 }
 
 impl MemoryCheck {
     /// The GPUs as they were a moment ago. None until a reading is done, and if it failed, because the
     /// driver resets now and then.
-    fn poll(&mut self, devices: Devices) -> Reading {
+    fn poll(&mut self, devices: &Devices) -> Option<Vec<Gpu>> {
         if let Some(thread) = self.thread.take_if(|thread| thread.is_finished()) {
             return thread.join().ok().flatten();
         }
         let is_due = self.last.is_none_or(|at| at.elapsed() >= MEMORY_CHECK_EVERY);
         if self.thread.is_none() && is_due {
             self.last = Some(Instant::now());
-            self.thread = Some(thread::spawn(|| {
-                let gpus = devices.read_all().ok()?;
-                Some((devices, gpus))
-            }));
+            let devices = devices.clone();
+            self.thread = Some(thread::spawn(move || devices.read_all().ok()));
         }
         None
     }
@@ -183,6 +183,8 @@ fn is_cut_off(job: &Job, active: &[Active]) -> bool {
 
 /// Returns true once nothing is left to do and the claim is released.
 fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim: &mut Option<File>) -> Result<bool> {
+    // Kept only if a job could start now, or one would start later on the free memory of before a pause.
+    let last_check = std::mem::take(check);
     let mut supervised = Ok(());
     active.retain_mut(|own| match supervise(store, own) {
         Ok(goes_on) => goes_on,
@@ -232,8 +234,11 @@ fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim:
         return Ok(false);
     };
     let left = devices.gpus.iter().filter(|gpu| !taken.contains(&gpu.uuid)).count();
-    if left >= next.gpus
-        && let Some((devices, gpus)) = check.poll(devices)
+    if left < next.gpus {
+        return Ok(false);
+    }
+    *check = last_check;
+    if let Some(gpus) = check.poll(&devices)
         && let Some(share) = devices.free(&gpus, next.gpus, next.max_used_mib, &taken)
     {
         check.last = None;
