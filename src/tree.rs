@@ -2,12 +2,15 @@
 //! has the only handle, so Windows kills them all if the runner dies.
 
 use crate::wsl;
-use std::io::{Error, ErrorKind, Result};
+use std::fs::File;
+use std::io::{Error, ErrorKind, PipeReader, Read, Result, Write, pipe};
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -23,18 +26,23 @@ unsafe extern "system" {
 }
 
 const MOST_PROCESSES: usize = 4096;
+const LONGEST_WAIT_FOR_OUTPUT: Duration = Duration::from_secs(5);
 
 pub struct Tree {
     main: Child,
     job: OwnedHandle,
     marker: String,
+    output: JoinHandle<()>,
     /// The open handles keep Windows from reusing these process ids.
     frozen: Vec<(u32, OwnedHandle)>,
 }
 
 impl Tree {
     /// `marker` must be in the command's environment.
-    pub fn start(command: &mut Command, marker: &str) -> Result<Tree> {
+    pub fn start(mut command: Command, marker: &str, log: File) -> Result<Tree> {
+        // Given the log itself, WSL overwrites the lines of one stream with those of the other.
+        let (output, stdout) = pipe()?;
+        command.stderr(stdout.try_clone()?).stdout(stdout);
         let job = unsafe {
             let job = CreateJobObjectW(null(), null());
             if job.is_null() {
@@ -54,6 +62,8 @@ impl Tree {
         })?;
         // It starts suspended so that it cannot start anything before it is in the job object.
         let mut main = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        // The output ends only when no copy of the pipe's writing end is left.
+        drop(command);
         let assigned = check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), main.as_raw_handle()) });
         if let Err(error) = assigned {
             main.kill()?;
@@ -64,6 +74,7 @@ impl Tree {
             main,
             job,
             marker: marker.to_string(),
+            output: thread::spawn(|| keep(output, log)),
             frozen: Vec::new(),
         })
     }
@@ -72,10 +83,15 @@ impl Tree {
         Ok(self.main.try_wait()?.and_then(|status| status.code()))
     }
 
+    /// Returns once everything is dead and its output is in the log.
     pub fn kill(&mut self) -> Result<()> {
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
         self.main.wait()?;
         wsl::signal(&self.marker, "KILL");
+        let start = Instant::now();
+        while !self.output.is_finished() && start.elapsed() < LONGEST_WAIT_FOR_OUTPUT {
+            sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 
@@ -129,6 +145,14 @@ impl Tree {
         })?;
         let count = (list[0] as u64 >> 32) as usize;
         Ok(list[1..=count].iter().map(|id| *id as u32).collect())
+    }
+}
+
+fn keep(mut output: PipeReader, mut log: File) {
+    let mut chunk = [0; 65536];
+    while let Ok(length @ 1..) = output.read(&mut chunk) {
+        // The job must not stall because its log cannot be written.
+        let _ = log.write_all(&chunk[..length]);
     }
 }
 

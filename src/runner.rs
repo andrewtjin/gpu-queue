@@ -251,15 +251,14 @@ fn launch(store: &Store, job: &Job, log: File, environment: std::io::Result<Envi
         None => {}
     }
     environment.insert("WSLENV".into(), shared_with_wsl.join(":"));
-    let errors = log.try_clone()?;
     // Programs take the NUL device for a console; a pipe with no writer reads as end of input.
     let (input, _) = pipe()?;
     // Windows looks up a relative program path from the folder of the process that starts it.
     env::set_current_dir(&job.dir).map_err(|e| format!("cannot enter {}: {e}", job.dir.display()))?;
     let mut command = Command::new(&job.command[0]);
     command.args(&job.command[1..]).env_clear().envs(environment);
-    command.stdin(input).stdout(log).stderr(errors);
-    let tree = Tree::start(&mut command, &job.marker);
+    command.stdin(input);
+    let tree = Tree::start(command, &job.marker, log);
     env::set_current_dir(&store.dir)?;
     Ok(tree?)
 }

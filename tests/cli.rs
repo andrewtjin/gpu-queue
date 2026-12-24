@@ -904,3 +904,24 @@ fn status_names_no_runner_that_is_gone() {
     edit_state(&queue, |state| state["runner_pid"] = 4.into());
     assert_eq!(queue.runner_pid(), None);
 }
+
+#[test]
+fn a_wsl_job_keeps_every_line_of_both_streams_and_of_its_earlier_starts() {
+    let queue = Queue::new();
+    let script = "for i in $(seq 200); do echo out$GPU_QUEUE_START-$i; echo err$GPU_QUEUE_START-$i >&2; done; echo x >> starts; [ $GPU_QUEUE_START = 2 ] || sleep 60";
+    let client = queue
+        .job("w", FREE, &["wsl", "-e", "sh", "-c", script])
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("starts");
+    queue.ok(&["pause", "--stop"]);
+    queue.ok(&["resume"]);
+    let output = text(&finish(client));
+    let mut lines: Vec<&str> = output.lines().filter(|line| !line.starts_with("gpu: ")).collect();
+    lines.sort();
+    let mut expected: Vec<String> = (1..=2)
+        .flat_map(|start| (1..=200).flat_map(move |i| [format!("out{start}-{i}"), format!("err{start}-{i}")]))
+        .collect();
+    expected.sort();
+    assert_eq!(lines, expected);
+}

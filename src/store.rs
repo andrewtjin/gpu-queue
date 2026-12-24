@@ -5,7 +5,7 @@ use crate::{Result, secret};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -200,14 +200,7 @@ impl Store {
     }
 
     pub fn log(&self, id: u64) -> Result<File> {
-        // Git Bash programs cannot write to a handle opened for appending only.
-        let mut log = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.log_path(id))?;
-        log.seek(SeekFrom::End(0))?;
-        Ok(log)
+        Ok(OpenOptions::new().append(true).create(true).open(self.log_path(id))?)
     }
 
     pub fn log_path(&self, id: u64) -> PathBuf {
