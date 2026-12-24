@@ -100,8 +100,11 @@ impl State {
             .collect()
     }
 
-    pub fn next_waiting(&mut self) -> Option<&mut Job> {
-        self.jobs.iter_mut().find(|job| job.phase == Phase::Waiting)
+    /// A job that needs more GPUs than are `registered` does not hold up the others.
+    pub fn next_waiting(&mut self, registered: usize) -> Option<&mut Job> {
+        self.jobs
+            .iter_mut()
+            .find(|job| job.phase == Phase::Waiting && job.gpus <= registered)
     }
 
     pub fn move_to_front(&mut self, id: u64) -> Result<()> {
@@ -276,7 +279,13 @@ impl Store {
     fn load(&self) -> Result<State> {
         let path = self.dir.join("state.json");
         match fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))?),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| {
+                format!(
+                    "{} is damaged or was written by another version of gpu. Let that version finish its jobs, \
+                     then delete the file: {e}",
+                    path.display()
+                )
+            })?),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(State::default()),
             Err(error) => Err(error.into()),
         }

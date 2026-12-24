@@ -197,7 +197,8 @@ fn a_wsl_job_sees_its_own_gpus_and_what_its_environment_shares() {
     let show = "echo ${CUDA_VISIBLE_DEVICES-unset} $GPU_QUEUE_START $OTHER";
     let two = ["0, GPU-a, 9000, 8000, 0, Busy GPU", "1, GPU-b, 0, 8000, 0, Test GPU"];
     for (cards, seen) in [(&[CARD][..], "unset 1 kept"), (&two, "1 1 kept")] {
-        let queue = Queue::with_cards(&[cards[0].replace("9000", "0").as_str(), cards[cards.len() - 1]]);
+        let free: Vec<String> = cards.iter().map(|card| card.replace("9000", "0")).collect();
+        let queue = Queue::with_cards(&free.iter().map(String::as_str).collect::<Vec<_>>());
         queue.set_cards(cards);
         for (name, shared) in [
             ("WSLENV", "CUDA_VISIBLE_DEVICES:OTHER"),

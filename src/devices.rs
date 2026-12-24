@@ -12,6 +12,8 @@ const MARGIN_MIB: u64 = 2000;
 #[derive(Serialize, Deserialize)]
 pub struct Devices {
     nvidia_smi: PathBuf,
+    /// Whether the computer has more than one GPU, registered or not. One that fails can drop off the list.
+    several: bool,
     pub gpus: Vec<Registered>,
 }
 
@@ -59,6 +61,7 @@ impl Devices {
         if let Some(missing) = choices.only.iter().find(|i| found.iter().all(|gpu| gpu.index != **i)) {
             return Err(format!("this computer has no GPU {missing}").into());
         }
+        let several = found.len() + failed.len() > 1;
         found.retain(|gpu| choices.only.is_empty() || choices.only.contains(&gpu.index));
         let mut gpus = Vec::new();
         for gpu in &found {
@@ -83,7 +86,12 @@ impl Devices {
                 max_used_mib,
             });
         }
-        Ok((Devices { nvidia_smi, gpus }, found, failed))
+        let devices = Devices {
+            nvidia_smi,
+            several,
+            gpus,
+        };
+        Ok((devices, found, failed))
     }
 
     /// The registered GPUs as they are now.
@@ -118,7 +126,7 @@ impl Devices {
         let indexes: Vec<String> = free.iter().map(|gpu| gpu.index.to_string()).collect();
         Some(Share {
             uuids: free.iter().map(|gpu| gpu.uuid.clone()).collect(),
-            visible: (all.len() > 1).then(|| indexes.join(",")),
+            visible: (self.several || all.len() > 1).then(|| indexes.join(",")),
         })
     }
 

@@ -383,7 +383,10 @@ fn a_job_that_needs_two_gpus_waits_while_another_program_fills_one() {
     queue.set_cards(&[TWO_CARDS[0], "1, GPU-b, 20000, 24000, 90, Other Test GPU"]);
     let mut command = queue.command(&["run", "--name", "both", "--mins", "7", "--gpus", "2", "--"]);
     let mut client = command.args(python(SHOW_GPUS)).spawn().unwrap();
-    wait_for_message(&mut client, "starts when 2 of the 2 GPUs can be had");
+    wait_for_message(
+        &mut client,
+        "starts when 2 of the 2 GPUs run no job and have enough free memory",
+    );
     sleep(Duration::from_secs(3));
     assert!(client.try_wait().unwrap().is_none());
     queue.set_cards(&TWO_CARDS);
@@ -422,6 +425,12 @@ fn only_registered_gpus_are_used_and_a_failed_one_does_not_stop_the_others() {
     queue.set_cards(&[failed, TWO_CARDS[1], "2, GPU-c, 0, 8000, 0, Test GPU"]);
     let output = queue.run("a", SHOW_GPUS).finished();
     assert_eq!(text(&output), "1 PCI_BUS_ID");
+    for listed in [&[failed, TWO_CARDS[1]][..], &[TWO_CARDS[1]]] {
+        queue.set_cards(listed);
+        let output = queue.run("a", SHOW_GPUS).finished();
+        assert_eq!(text(&output), "1 PCI_BUS_ID", "only {listed:?} listed");
+    }
+    queue.set_cards(&[failed, TWO_CARDS[1], "2, GPU-c, 0, 8000, 0, Test GPU"]);
     let setup = text(&queue.setup(&[]).finished());
     assert!(
         setup.contains("registered GPU 1") && setup.contains(failed) && setup.contains("registered GPU 2"),
@@ -800,6 +809,7 @@ fn a_waiting_job_that_needs_more_gpus_than_are_left_says_so() {
     let reason = "cannot start: it needs 2 GPUs, and gpu setup registered 1";
     wait_for_message(&mut client, reason);
     assert!(queue.ok(&["status"]).contains(reason));
+    assert!(queue.run("behind", "pass").finished().status.success());
     queue.ok(&["cancel", "1"]);
     finish(client);
 }
@@ -828,4 +838,64 @@ fn a_loop_over_a_file_is_told_how_to_give_its_jobs_no_input() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("< /dev/null"));
     std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
     assert!(queue.run("a", "pass").stdin(file).finished().status.success());
+}
+
+#[test]
+fn a_job_behind_one_that_takes_longer_than_estimated_waits_for_that_job() {
+    let queue = Queue::new();
+    let running = queue.start("a", "running", "time.sleep(60)");
+    let waiting = queue.start("b", "waiting", "pass");
+    queue.edit_state(|state| {
+        let since = &mut state["jobs"][0]["phase"]["Running"]["since"];
+        *since = (since.as_u64().unwrap() - 600).into();
+    });
+    let status = queue.ok(&["status"]);
+    assert!(
+        status.contains("waiting  b  ~5 min, starts when a job ahead of it ends"),
+        "{status}"
+    );
+    queue.ok(&["cancel", "1"]);
+    finish(running);
+    finish(waiting);
+}
+
+#[test]
+fn the_next_job_says_what_it_waits_for_when_another_program_fills_the_last_gpu() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    let running = queue.start("a", "running", "time.sleep(60)");
+    queue.set_cards(&[TWO_CARDS[0], "1, GPU-b, 20000, 24000, 90, Other Test GPU"]);
+    let mut waiting = queue.run("b", "pass").spawn().unwrap();
+    wait_for_message(
+        &mut waiting,
+        "next, starts when 1 of the 2 GPUs runs no job and has enough free memory",
+    );
+    queue.ok(&["cancel", "1"]);
+    finish(running);
+    assert!(finish(waiting).status.success());
+}
+
+#[test]
+fn a_queue_of_another_version_is_called_that() {
+    let queue = Queue::new();
+    fs::write(queue.path("state.json"), r#"{"last_id": 1, "jobs": [{"id": 1}]}"#).unwrap();
+    let refused = queue.gpu(&["status"]);
+    let error = String::from_utf8_lossy(&refused.stderr).to_string();
+    fs::remove_file(queue.path("state.json")).unwrap();
+    assert_eq!(refused.status.code(), Some(125));
+    assert!(
+        error.contains("another version") && error.contains("state.json"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_fault_that_lasts_is_noted_once() {
+    let queue = Queue::new();
+    let client = queue.start("a", "running", "wait_for('go')");
+    fs::create_dir(queue.path("state.new")).unwrap();
+    fs::write(queue.path("go"), "").unwrap();
+    sleep(Duration::from_secs(5));
+    fs::remove_dir(queue.path("state.new")).unwrap();
+    assert!(finish(client).status.success());
+    assert_eq!(queue.read("runner.log").lines().count(), 1);
 }

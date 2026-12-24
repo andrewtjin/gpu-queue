@@ -75,13 +75,19 @@ pub fn run(store: &Store) -> Result<()> {
             note_fault(store, &error.to_string());
         }
     }
+    let mut last_fault = String::new();
     loop {
         match tick(store, &mut active, &mut check, &mut claim) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
+            Err(_) if store.dir.try_exists().is_ok_and(|exists| !exists) => return Ok(()),
             Err(error) => {
                 // Exiting would kill the running jobs over what may be a passing fault.
-                note_fault(store, &error.to_string());
+                let fault = error.to_string();
+                if fault != last_fault {
+                    note_fault(store, &fault);
+                    last_fault = fault;
+                }
                 sleep(Duration::from_secs(1));
             }
         }
@@ -216,7 +222,11 @@ fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim:
         return Ok(false);
     }
     let taken = state.taken_gpus();
-    let (Some(next), Ok(devices)) = (state.next_waiting(), store.devices()) else {
+    let Ok(devices) = store.devices() else {
+        return Ok(false);
+    };
+    let registered = devices.gpus.len();
+    let Some(next) = state.next_waiting(registered) else {
         return Ok(false);
     };
     let left = devices.gpus.iter().filter(|gpu| !taken.contains(&gpu.uuid)).count();
@@ -225,12 +235,12 @@ fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim:
         && let Some(share) = devices.free(&gpus, next.gpus, next.max_used_mib, &taken)
     {
         check.last = None;
-        active.extend(start(store, next.id, share)?);
+        active.extend(start(store, next.id, share, registered)?);
     }
     Ok(false)
 }
 
-fn start(store: &Store, id: u64, share: Share) -> Result<Option<Active>> {
+fn start(store: &Store, id: u64, share: Share, registered: usize) -> Result<Option<Active>> {
     // Opened first: while another program holds one of these files, the job stays in line.
     let mut log = store.log(id)?;
     let environment = store.environment(id);
@@ -239,7 +249,7 @@ fn start(store: &Store, id: u64, share: Share) -> Result<Option<Active>> {
         return Ok(None);
     }
     let job = store.update(|state: &mut State| {
-        if state.pause.is_some() || state.next_waiting().is_none_or(|next| next.id != id) {
+        if state.pause.is_some() || state.next_waiting(registered).is_none_or(|next| next.id != id) {
             return Ok(None);
         }
         let job = state.job(id)?;

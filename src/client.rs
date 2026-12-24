@@ -126,18 +126,28 @@ fn pass_on(log: &mut File) -> Result<()> {
 }
 
 fn progress(store: &Store, state: &State, job: &Job) -> String {
+    let registered = registered(store);
     let ahead: Vec<&Job> = state
         .unfinished()
         .into_iter()
         .take_while(|other| other.id != job.id)
+        .filter(|other| other.gpus <= registered)
         .collect();
+    let is_next = ahead.iter().all(|other| other.phase != Phase::Waiting);
     match (&job.phase, ahead.first()) {
         (Phase::Running { frozen_at: Some(_), .. }, _) => "paused, frozen in place".into(),
         (Phase::Running { .. }, _) => "running".into(),
+        _ if job.gpus > registered => starts_when(store, job),
         _ if state.pause.is_some() => "waiting; the queue is paused until gpu resume".into(),
+        (_, Some(_)) if is_next && registered > 1 => format!("next, {}", starts_when(store, job)),
         (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), first.name),
         (_, None) => format!("first in line, {}", starts_when(store, job)),
     }
+}
+
+/// A computer without a setup counts as one with a single GPU.
+fn registered(store: &Store) -> usize {
+    store.devices().map_or(1, |devices| devices.gpus.len())
 }
 
 fn too_few(needed: usize, registered: usize) -> String {
@@ -158,7 +168,18 @@ fn starts_when(store: &Store, job: &Job) -> String {
             ),
             None => "starts when the GPU is free".into(),
         },
-        several => format!("starts when {} of the {} GPUs can be had", job.gpus, several.len()),
+        several => {
+            let what = if job.gpus == 1 {
+                "runs no job and has"
+            } else {
+                "run no job and have"
+            };
+            format!(
+                "starts when {} of the {} GPUs {what} enough free memory",
+                job.gpus,
+                several.len()
+            )
+        }
     }
 }
 
@@ -268,7 +289,8 @@ pub fn status(store: &Store) -> Result<i32> {
         None if state.unfinished().is_empty() => say!("queue: empty"),
         None => {}
     }
-    let registered = store.devices().map_or(1, |devices| devices.gpus.len());
+    let registered = registered(store);
+    let left = registered.saturating_sub(state.taken_gpus().len());
     let mut free_in = vec![0; registered.max(1)];
     for job in state.unfinished() {
         let what = match &job.phase {
@@ -288,11 +310,13 @@ pub fn status(store: &Store) -> Result<i32> {
                 };
                 format!("{what}  {}  {place}{elapsed} of ~{} min", job.name, job.mins)
             }
+            _ if job.gpus > registered => format!("waiting  {}  {}", job.name, starts_when(store, job)),
             _ => {
                 let wait_mins = take_turn(&mut free_in, job.gpus, job.mins);
                 let starts = match state.pause {
                     Some(_) => "starts after gpu resume".to_string(),
-                    None if wait_mins == 0 => starts_when(store, job),
+                    None if wait_mins == 0 && left >= job.gpus => starts_when(store, job),
+                    None if wait_mins == 0 => "starts when a job ahead of it ends".into(),
                     None => format!("starts in ~{wait_mins} min"),
                 };
                 format!("waiting  {}  ~{} min, {starts}", job.name, job.mins)

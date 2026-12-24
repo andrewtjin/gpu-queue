@@ -332,6 +332,25 @@ fn the_runner_ends_although_its_sign_in_entry_cannot_be_removed() {
 }
 
 #[test]
+fn the_runner_and_its_job_end_when_their_folder_is_deleted() {
+    let (home, queue) = (Home::new(), Queue::new());
+    home.setup(&queue);
+    let mut client = home
+        .gpu(&queue, &["run", "--name", "a", "--mins", "1", "--"])
+        .args(python("hold(); add('ready', 'x'); time.sleep(60)"))
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("ready");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    let state = home.0.path().join("state/gpu-queue");
+    let claim = fs::File::open(state.join("runner.lock")).unwrap();
+    fs::remove_dir_all(&state).unwrap();
+    wait_until("the runner to end", || claim.try_lock().is_ok());
+    wait_until("the job to end", || !queue.is_locked("busy"));
+}
+
+#[test]
 fn a_job_whose_keeper_was_killed_too_is_dead_before_it_starts_again() {
     let queue = Queue::new();
     let script = with_strays(
