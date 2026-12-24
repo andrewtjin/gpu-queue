@@ -2,7 +2,7 @@
 //! A memory limit no card reaches means "free"; a limit of 0 means "never free".
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -16,6 +16,9 @@ const FREE: &str = "4000000";
 const NEVER_FREE: &str = "0";
 const COUNT_UP: &str =
     "$n = 0; while ($true) { $n++; Set-Content count \"$env:GPU_QUEUE_START $n\"; Start-Sleep -Milliseconds 50 }";
+
+/// Keeps a file open that nothing else can open until the job is dead. Windows soon gives a dead process's id to another.
+const HOLD_BUSY: &str = "$f = [IO.File]::Open(\"$PWD\\busy\", 'Create', 'Write', 'None')";
 
 struct Queue(TempDir);
 
@@ -100,6 +103,12 @@ impl Queue {
             .to_string()
     }
 
+    /// Whether the job that ran `HOLD_BUSY` is alive.
+    fn is_busy(&self) -> bool {
+        assert!(self.path("busy").exists());
+        fs::File::open(self.path("busy")).is_err()
+    }
+
     fn wait_for_file(&self, name: &str) {
         wait_until(name, || !self.read(name).is_empty());
     }
@@ -142,6 +151,18 @@ fn alive(pid: &str) -> bool {
         .output()
         .unwrap();
     text(&list).split_whitespace().any(|word| word == pid)
+}
+
+fn wait_for_message(client: &mut Child, message: &str) {
+    let mut errors = client.stderr.take().unwrap();
+    let mut seen = String::new();
+    while !seen.contains(message) {
+        let mut chunk = [0; 256];
+        let length = errors.read(&mut chunk).unwrap();
+        assert!(length > 0, "the client ended without saying {message}: {seen}");
+        seen += &String::from_utf8_lossy(&chunk[..length]);
+    }
+    client.stderr = Some(errors);
 }
 
 fn finish(child: Child) -> Output {
@@ -330,13 +351,14 @@ fn a_stopping_pause_kills_the_job_and_a_rushed_one_can_go_before_it() {
     let long = queue.start(
         "long",
         "running",
-        &format!("Set-Content pid $PID; if ($env:GPU_QUEUE_START -eq '1') {{ {COUNT_UP} }}; Add-Content log long"),
+        &format!("{HOLD_BUSY}; if ($env:GPU_QUEUE_START -eq '1') {{ {COUNT_UP} }}; Add-Content log long"),
     );
     queue.wait_for_file("count");
     let rushed = queue.start("rushed", "waiting", "Add-Content log rushed");
     queue.ok(&["pause"]);
+    assert!(queue.is_busy());
     queue.ok(&["pause", "--stop"]);
-    assert!(!alive(&queue.read("pid")));
+    assert!(!queue.is_busy());
     queue.ok(&["first", "2"]);
     sleep(Duration::from_secs(1));
     assert!(!queue.path("log").exists());
@@ -545,12 +567,12 @@ fn time_spent_frozen_does_not_count_as_run_time() {
             .ok(&["status"])
             .contains("waiting  b  ~5 min, starts after gpu resume")
     );
-    let mut state: serde_json::Value = serde_json::from_str(&queue.read("state.json")).unwrap();
-    let phase = &mut state["jobs"][0]["phase"]["Running"];
-    let started = phase["since"].as_u64().unwrap();
-    phase["since"] = (started - 600).into();
-    phase["frozen_at"] = (started - 530).into();
-    fs::write(queue.path("state.json"), state.to_string()).unwrap();
+    edit_state(&queue, |state| {
+        let phase = &mut state["jobs"][0]["phase"]["Running"];
+        let started = phase["since"].as_u64().unwrap();
+        phase["since"] = (started - 600).into();
+        phase["frozen_at"] = (started - 530).into();
+    });
     assert!(queue.ok(&["status"]).contains("frozen  a  1 of ~5 min"));
     queue.ok(&["resume"]);
     assert!(queue.ok(&["status"]).contains("running  a  1 of ~5 min"));
@@ -606,11 +628,12 @@ fn a_wsl_job_sees_a_gpu_that_is_hidden_from_wsl_too() {
 #[test]
 fn a_job_held_back_by_gpu_memory_says_so() {
     let queue = Queue::new();
-    let client = queue.job("a", NEVER_FREE, &["cmd"]).spawn().unwrap();
-    queue.wait_for_status("waiting  a  ~5 min, starts when less than 0 MiB of GPU memory is in use");
+    let reason = "starts when less than 0 MiB of GPU memory is in use";
+    let mut client = queue.job("a", NEVER_FREE, &["cmd"]).spawn().unwrap();
+    wait_for_message(&mut client, reason);
+    assert!(queue.ok(&["status"]).contains(&format!("waiting  a  ~5 min, {reason}")));
     queue.ok(&["cancel", "1"]);
-    let output = finish(client);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("starts when less than 0 MiB of GPU memory is in use"));
+    finish(client);
 }
 
 /// Opens a file the way a program does that lets others only read it.
@@ -636,12 +659,14 @@ fn lock_out(path: &Path) -> fs::File {
 
 /// Starts a job, asks for a stopping pause, and returns once the job is dead but the pause may still be under way.
 fn kill_by_pause(queue: &Queue) -> (Child, Child) {
-    let script =
-        "$f = [IO.File]::Open(\"$PWD\\busy\", 'Create', 'Write', 'None'); Add-Content starts x; Start-Sleep 60";
-    let client = queue.start("a", "running", script);
+    let client = queue.start(
+        "a",
+        "running",
+        &format!("{HOLD_BUSY}; Add-Content starts x; Start-Sleep 60"),
+    );
     queue.wait_for_file("starts");
     let pause = queue.command(&["pause", "--stop"]).spawn().unwrap();
-    while fs::File::open(queue.path("busy")).is_err() {
+    while queue.is_busy() {
         sleep(Duration::from_millis(2));
     }
     (client, pause)
@@ -650,7 +675,9 @@ fn kill_by_pause(queue: &Queue) -> (Child, Child) {
 fn edit_state(queue: &Queue, change: impl FnOnce(&mut serde_json::Value)) {
     let mut state = serde_json::from_str(&queue.read("state.json")).unwrap();
     change(&mut state);
-    fs::write(queue.path("state.json"), state.to_string()).unwrap();
+    // Replaced whole, as the queue does it, because a client may be reading it.
+    fs::write(queue.path("edited"), state.to_string()).unwrap();
+    fs::rename(queue.path("edited"), queue.path("state.json")).unwrap();
 }
 
 #[test]
@@ -678,7 +705,9 @@ fn a_job_whose_log_is_held_by_another_program_waits_and_nothing_runs_beside_it()
 fn a_job_whose_log_was_deleted_still_starts_stops_and_cancels() {
     let queue = Queue::new();
     queue.ok(&["pause"]);
-    let client = queue.start("a", "waiting", COUNT_UP);
+    let mut client = queue.start("a", "waiting", COUNT_UP);
+    // By then it has the log open.
+    wait_for_message(&mut client, "gpu: waiting");
     fs::remove_file(queue.path("1.log")).unwrap();
     queue.ok(&["resume"]);
     wait_until("start 1", || queue.read("count").starts_with("1 "));
@@ -695,12 +724,17 @@ fn a_job_whose_log_was_deleted_still_starts_stops_and_cancels() {
 #[test]
 fn a_job_from_a_deleted_queue_is_stopped_and_does_not_end_a_new_one() {
     let queue = Queue::new();
-    let old = queue.start("old", "running", "Set-Content pid $PID; Start-Sleep 60");
-    queue.wait_for_file("pid");
+    let old = queue.start(
+        "old",
+        "running",
+        &format!("{HOLD_BUSY}; Set-Content started x; Start-Sleep 60"),
+    );
+    queue.wait_for_file("started");
+    assert!(queue.is_busy());
     fs::remove_file(queue.path("state.json")).unwrap();
     let new = queue.run("new", "Start-Sleep 2; 'new ran'; exit 7").output().unwrap();
     assert_eq!((text(&new).as_str(), new.status.code()), ("new ran", Some(7)));
-    assert!(!alive(&queue.read("pid")));
+    assert!(!queue.is_busy());
     finish(old);
 }
 
