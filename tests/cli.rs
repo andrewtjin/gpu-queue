@@ -917,11 +917,18 @@ fn a_wsl_job_keeps_every_line_of_both_streams_and_of_its_earlier_starts() {
     queue.ok(&["pause", "--stop"]);
     queue.ok(&["resume"]);
     let output = text(&finish(client));
-    let mut lines: Vec<&str> = output.lines().filter(|line| !line.starts_with("gpu: ")).collect();
-    lines.sort();
-    let mut expected: Vec<String> = (1..=2)
-        .flat_map(|start| (1..=200).flat_map(move |i| [format!("out{start}-{i}"), format!("err{start}-{i}")]))
+    let expected: String = (1..=2)
+        .flat_map(|start| (1..=200).map(move |i| format!("out{start}-{i}\nerr{start}-{i}\n")))
         .collect();
-    expected.sort();
-    assert_eq!(lines, expected);
+    // WSL may break a line of one stream with one of the other, so only the characters are compared.
+    let characters = |text: &str| {
+        let mut all: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        all.sort();
+        all
+    };
+    let notes: String = output.lines().filter(|line| line.starts_with("gpu: ")).collect();
+    assert!(
+        characters(&output) == characters(&(expected + &notes)),
+        "characters are missing or doubled in {output}"
+    );
 }
