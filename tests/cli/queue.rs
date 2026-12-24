@@ -12,7 +12,7 @@ pub const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 pub const CARD: &str = "0, GPU-a, 100, 8000, 0, Test GPU";
 /// Memory limits: more than any card has, and less than any card uses.
 pub const FREE: &str = "4000000";
-pub const NEVER_FREE: &str = "0";
+pub const NEVER_FREE: &str = "1";
 
 pub struct Queue(TempDir);
 
@@ -25,10 +25,14 @@ impl Queue {
         let queue = Queue(TempDir::new().unwrap());
         queue.set_cards(cards);
         fs::write(queue.path("job.py"), include_str!("job.py")).unwrap();
-        fs::write(queue.path("nvidia-smi.cmd"), "@type \"%GPU_QUEUE_DIR%\\cards.csv\"\r\n").unwrap();
+        fs::write(
+            queue.path("nvidia-smi.cmd"),
+            "@if exist \"%GPU_QUEUE_DIR%\\hang\" ping -n 20 127.0.0.1 >nul\r\n@type \"%GPU_QUEUE_DIR%\\cards.csv\"\r\n",
+        )
+        .unwrap();
         fs::write(
             queue.path("nvidia-smi.sh"),
-            "#!/bin/sh\ncat \"$GPU_QUEUE_DIR/cards.csv\"\n",
+            "#!/bin/sh\n[ -e \"$GPU_QUEUE_DIR/hang\" ] && sleep 20\ncat \"$GPU_QUEUE_DIR/cards.csv\"\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -70,7 +74,11 @@ impl Queue {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gpu"));
+        self.command_of(Path::new(env!("CARGO_BIN_EXE_gpu")), args)
+    }
+
+    pub fn command_of(&self, program: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command.args(args).current_dir(self.folder());
         command.env("GPU_QUEUE_DIR", self.folder());
         command.env("PYTHONPATH", self.folder());
@@ -130,9 +138,13 @@ impl Queue {
     pub fn kill_runner(&self) {
         // Two commands may have started one each; the spare gives up after half a second.
         sleep(Duration::from_millis(700));
+        assert!(kill_command(&self.runner()).output().unwrap().status.success());
+    }
+
+    /// The process id of the runner that works, or worked last.
+    pub fn runner(&self) -> String {
         let state: serde_json::Value = serde_json::from_str(&self.read("state.json")).unwrap();
-        let pid = state["runner_pid"].to_string();
-        assert!(kill_command(&pid).output().unwrap().status.success());
+        state["runner_pid"].to_string()
     }
 
     pub fn read(&self, name: &str) -> String {
@@ -218,13 +230,27 @@ pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 pub fn wait_for_message(client: &mut Child, message: &str) {
     let mut errors = client.stderr.take().unwrap();
-    let mut seen = String::new();
-    while !seen.contains(message) {
+    let wanted = message.to_string();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut seen = String::new();
         let mut chunk = [0; 256];
-        let length = errors.read(&mut chunk).unwrap();
-        assert!(length > 0, "the client ended without saying {message}: {seen}");
-        seen += &String::from_utf8_lossy(&chunk[..length]);
-    }
+        while !seen.contains(&wanted) {
+            match errors.read(&mut chunk) {
+                Ok(length @ 1..) => seen += &String::from_utf8_lossy(&chunk[..length]),
+                _ => break,
+            }
+        }
+        let _ = send.send((errors, seen));
+    });
+    let Ok((errors, seen)) = receive.recv_timeout(LONGEST_WAIT) else {
+        client.kill().unwrap();
+        panic!("the client did not say {message}");
+    };
+    assert!(
+        seen.contains(message),
+        "the client ended without saying {message}: {seen}"
+    );
     client.stderr = Some(errors);
 }
 

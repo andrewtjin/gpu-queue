@@ -1,6 +1,6 @@
 //! The one background process that runs the jobs. It exists only while a job is unfinished.
 
-use crate::devices::Share;
+use crate::devices::{Devices, Gpu, Share};
 use crate::process::Process;
 use crate::store::{DIR_VARIABLE, Environment, Job, Pause, Phase, State, Store, now, take};
 use crate::{Result, system};
@@ -8,7 +8,7 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{Write, pipe};
 use std::process::{Command, Stdio, id};
-use std::thread::sleep;
+use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 pub const START: &str = "start-runner";
@@ -43,7 +43,7 @@ pub fn start_detached() -> Result<()> {
 }
 
 fn this_program(argument: &str) -> Result<Command> {
-    let mut command = Command::new(env::current_exe()?);
+    let mut command = Command::new(system::this_program()?);
     // A job may be the one that starts the runner, which must not be taken for a part of it.
     command.arg(argument).env_remove(MARKER);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -63,18 +63,23 @@ pub fn run(store: &Store) -> Result<()> {
         return Ok(());
     };
     let mut claim = Some(claim);
+    #[cfg(target_os = "linux")]
+    system::catch_end_signal();
     env::set_current_dir(&store.dir)?;
     let mut active = Vec::new();
-    recover(store, &active)?;
-    set_sign_in_entry(true)?;
-    let mut memory_checked = None;
+    let mut check = MemoryCheck::default();
+    for prepared in [recover(store, &active), set_sign_in_entry(true)] {
+        if let Err(error) = prepared {
+            note_fault(store, &error.to_string());
+        }
+    }
     loop {
-        match tick(store, &mut active, &mut memory_checked, &mut claim) {
+        match tick(store, &mut active, &mut check, &mut claim) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => {
-                // Exiting would kill the running job over what may be a passing fault.
-                note_fault(store, &error.to_string())?;
+                // Exiting would kill the running jobs over what may be a passing fault.
+                note_fault(store, &error.to_string());
                 sleep(Duration::from_secs(1));
             }
         }
@@ -82,12 +87,41 @@ pub fn run(store: &Store) -> Result<()> {
     }
 }
 
-fn note_fault(store: &Store, fault: &str) -> Result<()> {
-    let mut log = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(store.dir.join("runner.log"))?;
-    Ok(writeln!(log, "{} {fault}", now())?)
+/// The fault may be that nothing can be written, so a failure is ignored.
+fn note_fault(store: &Store, fault: &str) {
+    let path = store.dir.join("runner.log");
+    if let Ok(mut log) = OpenOptions::new().append(true).create(true).open(path) {
+        let _ = writeln!(log, "{} {fault}", now());
+    }
+}
+
+/// None if it failed.
+type Reading = Option<(Devices, Vec<Gpu>)>;
+
+/// Reads the GPUs in a thread, because nvidia-smi can hang and the running jobs must be looked after.
+#[derive(Default)]
+struct MemoryCheck {
+    thread: Option<JoinHandle<Reading>>,
+    last: Option<Instant>,
+}
+
+impl MemoryCheck {
+    /// The GPUs as they were a moment ago. None until a reading is done, and if it failed, because the
+    /// driver resets now and then.
+    fn poll(&mut self, devices: Devices) -> Reading {
+        if let Some(thread) = self.thread.take_if(|thread| thread.is_finished()) {
+            return thread.join().ok().flatten();
+        }
+        let is_due = self.last.is_none_or(|at| at.elapsed() >= MEMORY_CHECK_EVERY);
+        if self.thread.is_none() && is_due {
+            self.last = Some(Instant::now());
+            self.thread = Some(thread::spawn(|| {
+                let gpus = devices.read_all().ok()?;
+                Some((devices, gpus))
+            }));
+        }
+        None
+    }
 }
 
 fn claim(store: &Store) -> Result<Option<File>> {
@@ -138,12 +172,7 @@ fn is_cut_off(job: &Job, active: &[Active]) -> bool {
 }
 
 /// Returns true once nothing is left to do and the claim is released.
-fn tick(
-    store: &Store,
-    active: &mut Vec<Active>,
-    memory_checked: &mut Option<Instant>,
-    claim: &mut Option<File>,
-) -> Result<bool> {
+fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim: &mut Option<File>) -> Result<bool> {
     let mut supervised = Ok(());
     active.retain_mut(|own| match supervise(store, own) {
         Ok(goes_on) => goes_on,
@@ -176,20 +205,23 @@ fn tick(
             saved.map(|()| false)
         };
     }
-    if state.pause.is_some() || memory_checked.is_some_and(|at| at.elapsed() < MEMORY_CHECK_EVERY) {
+    if system::is_told_to_end() {
+        return Ok(active.is_empty());
+    }
+    if state.pause.is_some() {
         return Ok(false);
     }
     let taken = state.taken_gpus();
-    if let Some(next) = state.next_waiting() {
-        *memory_checked = Some(Instant::now());
-        // The driver resets now and then, so a failed reading only means not yet.
-        let free = store
-            .devices()
-            .and_then(|devices| devices.free(next.gpus, next.max_used_mib, &taken));
-        if let Ok(Some(share)) = free {
-            *memory_checked = None;
-            active.extend(start(store, next.id, share)?);
-        }
+    let (Some(next), Ok(devices)) = (state.next_waiting(), store.devices()) else {
+        return Ok(false);
+    };
+    let left = devices.gpus.iter().filter(|gpu| !taken.contains(&gpu.uuid)).count();
+    if left >= next.gpus
+        && let Some((devices, gpus)) = check.poll(devices)
+        && let Some(share) = devices.free(&gpus, next.gpus, next.max_used_mib, &taken)
+    {
+        check.last = None;
+        active.extend(start(store, next.id, share)?);
     }
     Ok(false)
 }
@@ -259,8 +291,8 @@ fn launch(
     let (input, _) = pipe()?;
     // Windows looks up a relative program path from the folder of the process that starts it.
     env::set_current_dir(&job.dir).map_err(|e| format!("cannot enter {}: {e}", job.dir.display()))?;
-    let mut command = Command::new(&job.command[0]);
-    command.args(&job.command[1..]).env_clear().envs(environment);
+    let mut command = system::job_command(&job.command)?;
+    command.env_clear().envs(environment);
     command.stdin(input);
     let process = Process::start(command, &job.marker, log);
     env::set_current_dir(&store.dir)?;
@@ -276,24 +308,27 @@ fn supervise(store: &Store, running: &mut Active) -> Result<bool> {
         note_fault(
             store,
             &format!("job {id} was stopped because it is no longer in the queue"),
-        )?;
+        );
         return Ok(false);
     };
+    let must_end = system::is_told_to_end();
     if !running.killed
         && let Some(code) = running.process.exit_code()?
     {
         // A job that a shutdown ended is unfinished, not failed.
-        if code != 0 && system::is_shutting_down() {
+        if code == 0 || !(must_end || system::is_shutting_down()) {
+            running.process.kill()?;
+            store.finish(id, code, None)?;
+            return Ok(false);
+        }
+        if !must_end {
             return Ok(true);
         }
-        running.process.kill()?;
-        store.finish(id, code, None)?;
-        return Ok(false);
     }
     let Phase::Running { frozen_at, cancel, .. } = job.phase else {
         return Err(format!("job {id} is running but not marked so").into());
     };
-    if cancel || running.killed || state.pause == Some(Pause::Stop) {
+    if cancel || running.killed || must_end || state.pause == Some(Pause::Stop) {
         running.killed = true;
         running.process.kill()?;
         // The cancel may have come while the job was being killed, so it is read again here.
@@ -307,6 +342,11 @@ fn supervise(store: &Store, running: &mut Active) -> Result<bool> {
         })?;
         if cancelled {
             store.finish(id, CANCELLED, Some("cancelled"))?;
+        } else if must_end {
+            store.note(
+                id,
+                "stopped by a sign-out or a shutdown; it starts again at the next sign-in",
+            );
         } else {
             store.note(id, "stopped by gpu pause --stop; gpu resume starts it again");
         }
@@ -343,6 +383,19 @@ fn mark_thawed(store: &Store, id: u64) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// Fails if no sign-in entry can be made on this computer.
+pub fn try_sign_in_entry(store: &Store) -> Result<()> {
+    // A living runner has made its own.
+    let Some(_claim) = store.claim_runner()? else {
+        return Ok(());
+    };
+    set_sign_in_entry(true)?;
+    if store.read().is_ok_and(|state| state.unfinished().is_empty()) {
+        set_sign_in_entry(false)?;
+    }
+    Ok(())
 }
 
 /// The entry starts a runner again when the user signs in after a restart.

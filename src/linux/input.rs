@@ -1,15 +1,16 @@
 //! A job may start hours later or a second time, so input piped to gpu run cannot reach it.
 
 use std::fs::File;
-use std::io::{Error, Result, stdin};
+use std::io::{Error, Result, Seek, stdin};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::FileTypeExt;
 
 pub fn is_waiting() -> Result<bool> {
     let input = stdin();
-    let about = File::from(input.as_fd().try_clone_to_owned()?).metadata()?;
+    let mut file = File::from(input.as_fd().try_clone_to_owned()?);
+    let about = file.metadata()?;
     if about.is_file() {
-        return Ok(about.len() > 0);
+        return Ok(about.len() > file.stream_position()?);
     }
     if !about.file_type().is_fifo() && !about.file_type().is_socket() {
         return Ok(false);

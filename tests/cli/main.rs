@@ -378,6 +378,19 @@ fn jobs_on_two_gpus_run_side_by_side_and_none_overtakes_a_job_that_needs_both() 
 }
 
 #[test]
+fn a_job_that_needs_two_gpus_waits_while_another_program_fills_one() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    queue.set_cards(&[TWO_CARDS[0], "1, GPU-b, 20000, 24000, 90, Other Test GPU"]);
+    let mut command = queue.command(&["run", "--name", "both", "--mins", "7", "--gpus", "2", "--"]);
+    let mut client = command.args(python(SHOW_GPUS)).spawn().unwrap();
+    wait_for_message(&mut client, "starts when 2 of the 2 GPUs can be had");
+    sleep(Duration::from_secs(3));
+    assert!(client.try_wait().unwrap().is_none());
+    queue.set_cards(&TWO_CARDS);
+    assert_eq!(text(&finish(client)), "0,1 PCI_BUS_ID");
+}
+
+#[test]
 fn a_pause_and_a_dead_runner_affect_the_jobs_on_every_gpu() {
     let queue = Queue::with_cards(&TWO_CARDS);
     let jobs = ["a", "b"].map(|name| queue.start(name, "running", &format!("count_up('{name}')")));
@@ -409,6 +422,11 @@ fn only_registered_gpus_are_used_and_a_failed_one_does_not_stop_the_others() {
     queue.set_cards(&[failed, TWO_CARDS[1], "2, GPU-c, 0, 8000, 0, Test GPU"]);
     let output = queue.run("a", SHOW_GPUS).finished();
     assert_eq!(text(&output), "1 PCI_BUS_ID");
+    let setup = text(&queue.setup(&[]).finished());
+    assert!(
+        setup.contains("registered GPU 1") && setup.contains(failed) && setup.contains("registered GPU 2"),
+        "{setup}"
+    );
     queue.set_cards(&TWO_CARDS);
     assert!(queue.setup(&["--only", "1"]).finished().status.success());
     let output = queue.run("a", SHOW_GPUS).finished();
@@ -470,6 +488,7 @@ fn bad_usage_and_missing_programs_are_reported() {
         &["run", "--name", "a", "--mins", "5", "x"],
         &["setup", "--only", "a"],
         &["setup", "now"],
+        &["setup", "--max-used-mib", "0"],
         &["first", "1", "--dry-run"],
         &["pause", "--help"],
         &["cancel", "x"],
@@ -726,4 +745,87 @@ if START == '1': time.sleep(60)";
     let client = queue.run("a", script).spawn().unwrap();
     queue.stop_and_resume_after("starts");
     assert_output_of_two_starts(&finish(client));
+}
+
+#[test]
+fn a_job_that_ends_while_nothing_can_be_saved_is_not_run_again() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    let short = "add('short', START); wait_for('go')";
+    let long = "add('long', START); wait_for('end')";
+    let jobs = [queue.start("a", "running", short), queue.start("b", "running", long)];
+    queue.wait_for_file("short");
+    queue.wait_for_file("long");
+    // Folders in place of the files it writes fail as a full disk does.
+    let blocked = ["state.new", "runner.log"].map(|name| queue.path(name));
+    for path in &blocked {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(queue.path("go"), "").unwrap();
+    sleep(Duration::from_secs(3));
+    for path in &blocked {
+        fs::remove_dir(path).unwrap();
+    }
+    fs::write(queue.path("end"), "").unwrap();
+    for job in jobs {
+        assert_eq!(finish(job).status.code(), Some(0));
+    }
+    assert_eq!((queue.read("short").as_str(), queue.read("long").as_str()), ("1", "1"));
+}
+
+#[test]
+fn a_running_job_can_be_cancelled_while_nvidia_smi_hangs() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    let running = queue.start("a", "running", "time.sleep(60)");
+    fs::write(queue.path("hang"), "").unwrap();
+    let waiting = queue.run("b", "pass").spawn().unwrap();
+    wait_until("the second job to be queued", || queue.path("2.log").exists());
+    sleep(Duration::from_secs(3));
+    let start = Instant::now();
+    queue.ok(&["cancel", "1"]);
+    assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+    fs::remove_file(queue.path("hang")).unwrap();
+    assert_eq!(finish(running).status.code(), Some(130));
+    assert_eq!(finish(waiting).status.code(), Some(0));
+}
+
+#[test]
+fn a_waiting_job_that_needs_more_gpus_than_are_left_says_so() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    queue.ok(&["pause"]);
+    let mut command = queue.command(&["run", "--name", "both", "--mins", "7", "--gpus", "2", "--"]);
+    let mut client = command.args(python("pass")).spawn().unwrap();
+    wait_for_message(&mut client, "gpu: waiting");
+    assert!(queue.setup(&["--only", "1"]).finished().status.success());
+    queue.ok(&["resume"]);
+    let reason = "cannot start: it needs 2 GPUs, and gpu setup registered 1";
+    wait_for_message(&mut client, reason);
+    assert!(queue.ok(&["status"]).contains(reason));
+    queue.ok(&["cancel", "1"]);
+    finish(client);
+}
+
+#[test]
+fn the_setup_does_not_take_the_memory_of_the_queues_own_job_for_normal() {
+    let queue = Queue::new();
+    let client = queue.start("a", "running", "time.sleep(60)");
+    queue.set_cards(&["0, GPU-a, 3000, 8000, 90, Test GPU"]);
+    let refused = queue.setup(&[]).finished();
+    assert_eq!(refused.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("a job of this queue is running"));
+    assert!(queue.setup(&["--max-used-mib", "2500"]).finished().status.success());
+    queue.ok(&["cancel", "1"]);
+    finish(client);
+}
+
+#[test]
+fn a_loop_over_a_file_is_told_how_to_give_its_jobs_no_input() {
+    let queue = Queue::new();
+    let list = queue.path("list");
+    fs::write(&list, "one\ntwo\n").unwrap();
+    let mut file = fs::File::open(&list).unwrap();
+    let refused = queue.run("a", "pass").stdin(file.try_clone().unwrap()).finished();
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("< /dev/null"));
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)).unwrap();
+    assert!(queue.run("a", "pass").stdin(file).finished().status.success());
 }

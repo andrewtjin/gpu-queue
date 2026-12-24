@@ -126,10 +126,10 @@ pub struct Store {
 impl Store {
     pub fn open() -> Result<Store> {
         let dir = match std::env::var_os(DIR_VARIABLE) {
-            Some(dir) => PathBuf::from(dir),
+            Some(dir) => std::path::absolute(dir)?,
             None => system::state_folder()?.join("gpu-queue"),
         };
-        system::create_private_folder(&dir)?;
+        system::create_private_folder(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         Ok(Store { dir })
     }
 
@@ -267,11 +267,9 @@ impl Store {
     }
 
     fn lock_file(&self, name: &str) -> Result<File> {
-        Ok(OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join(name))?)
+        let path = self.dir.join(name);
+        let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path);
+        Ok(file.map_err(|e| format!("cannot open {}: {e}", path.display()))?)
     }
 
     fn load(&self) -> Result<State> {

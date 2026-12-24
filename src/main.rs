@@ -69,7 +69,10 @@ Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    system::expect_children();
+    let args: std::result::Result<Vec<String>, _> = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect();
+    let args = args.unwrap_or_else(|arg| usage_error(&format!("{} is not valid Unicode", arg.display())));
     exit(dispatch(&args).unwrap_or_else(|error| {
         tell!("gpu: {error}");
         125
@@ -81,6 +84,10 @@ fn dispatch(args: &[String]) -> Result<i32> {
     if matches!(words[..], ["help" | "--help" | "-h"]) {
         say!("{USAGE}");
         return Ok(0);
+    }
+    #[cfg(target_os = "linux")]
+    if let [system::KEEP, _, ..] = words[..] {
+        return system::keep(&args[1..]);
     }
     let store = Store::open()?;
     match words[..] {
@@ -125,7 +132,7 @@ fn parse_setup(args: &[String]) -> std::result::Result<Choices, String> {
                 let indexes = value()?.split(',').map(|index| whole_number(flag, index.trim()));
                 choices.only = indexes.collect::<std::result::Result<_, _>>()?;
             }
-            "--max-used-mib" => choices.max_used_mib = Some(whole_number(flag, value()?)?.into()),
+            "--max-used-mib" => choices.max_used_mib = Some(at_least_1(flag, value()?)?.into()),
             "--nvidia-smi" => choices.nvidia_smi = Some(value()?.into()),
             _ => return Err(format!("unexpected {flag}")),
         }
@@ -144,17 +151,14 @@ fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
         match flag.as_str() {
             "--name" => name = Some(value()?.clone()),
             "--mins" => mins = Some(whole_number(flag, value()?)?),
-            "--gpus" => gpus = whole_number(flag, value()?)?,
-            "--max-used-mib" => max_used_mib = Some(whole_number(flag, value()?)?.into()),
+            "--gpus" => gpus = at_least_1(flag, value()?)?,
+            "--max-used-mib" => max_used_mib = Some(at_least_1(flag, value()?)?.into()),
             _ => return Err(format!("unexpected {flag}; the command goes after --")),
         }
     }
     let name = name.ok_or("--name is required")?;
     if name.trim().is_empty() || name.contains(char::is_control) {
         return Err("--name must be one line of text".into());
-    }
-    if gpus == 0 {
-        return Err("--gpus must be at least 1".into());
     }
     let command: Vec<String> = args.cloned().collect();
     if command.is_empty() {
@@ -167,6 +171,13 @@ fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
         max_used_mib,
         command,
     })
+}
+
+fn at_least_1(flag: &str, value: &str) -> std::result::Result<u32, String> {
+    match whole_number(flag, value)? {
+        0 => Err(format!("{flag} must be at least 1")),
+        number => Ok(number),
+    }
 }
 
 fn whole_number(flag: &str, value: &str) -> std::result::Result<u32, String> {

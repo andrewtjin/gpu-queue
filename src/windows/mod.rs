@@ -56,6 +56,21 @@ pub fn kill_leftovers(marker: &str) {
     wsl::signal(marker, "KILL");
 }
 
+pub fn this_program() -> std::io::Result<PathBuf> {
+    env::current_exe()
+}
+
+pub fn job_command(words: &[String]) -> std::io::Result<Command> {
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..]);
+    Ok(command)
+}
+
+/// Windows ends the runner without a word.
+pub fn is_told_to_end() -> bool {
+    false
+}
+
 /// Windows ends the job's processes before the runner during a shutdown.
 pub fn is_shutting_down() -> bool {
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }

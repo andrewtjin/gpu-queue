@@ -14,8 +14,19 @@ const POLL: Duration = Duration::from_millis(250);
 const FINISHED_JOBS_SHOWN: usize = 5;
 
 pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
-    let (devices, gpus) = Devices::detect(choices)?;
+    let is_running = |state: State| state.jobs.iter().any(|job| matches!(job.phase, Phase::Running { .. }));
+    if choices.max_used_mib.is_none() && store.read().is_ok_and(is_running) {
+        return Err(
+            "a job of this queue is running, so how much memory is in use on a free GPU is unknown. \
+             Run gpu setup again when no job runs, or pass --max-used-mib"
+                .into(),
+        );
+    }
+    let (devices, gpus, failed) = Devices::detect(choices)?;
     store.register(&devices)?;
+    for line in failed {
+        say!("not registered, because nvidia-smi says: {line}");
+    }
     for (gpu, registered) in gpus.iter().zip(&devices.gpus) {
         match registered.max_used_mib {
             Some(limit) => say!(
@@ -32,6 +43,9 @@ pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
         }
     }
     say!("The limits allow for what is in use right now. If that is unusual, run gpu setup again later.");
+    if let Err(error) = runner::try_sign_in_entry(store) {
+        say!("After a restart, run gpu status to start unfinished jobs again; it cannot happen by itself: {error}");
+    }
     if fs::read_to_string("/proc/version").is_ok_and(|version| version.to_lowercase().contains("microsoft")) {
         say!(
             "This is WSL. A queue in Windows and a queue in WSL do not know of each other, so use only one of them; \
@@ -53,14 +67,13 @@ pub fn run(store: &Store, request: Request) -> Result<i32> {
     }
     let registered = store.devices()?.gpus.len();
     if request.gpus > registered {
-        return Err(format!(
-            "the job needs {} GPUs, and gpu setup registered {registered}",
-            request.gpus
-        )
-        .into());
+        return Err(too_few(request.gpus, registered).into());
     }
     if system::input_is_waiting()? {
-        tell!("gpu: a queued job gets no input, so nothing was queued; put it in a file that COMMAND reads");
+        tell!(
+            "gpu: a queued job gets no input, so nothing was queued; put it in a file that COMMAND reads. \
+             If the input is not for COMMAND, as in a loop over a list, add < /dev/null"
+        );
         return Ok(2);
     }
     let id = store.submit(request)?;
@@ -127,12 +140,17 @@ fn progress(store: &Store, state: &State, job: &Job) -> String {
     }
 }
 
+fn too_few(needed: usize, registered: usize) -> String {
+    format!("it needs {needed} GPUs, and gpu setup registered {registered}")
+}
+
 fn starts_when(store: &Store, job: &Job) -> String {
     let devices = match store.devices() {
         Ok(devices) => devices,
         Err(error) => return format!("cannot start: {error}"),
     };
     match &devices.gpus[..] {
+        few if few.len() < job.gpus => format!("cannot start: {}", too_few(job.gpus, few.len())),
         [only] => match only.max_used_mib {
             Some(usual) => format!(
                 "starts when less than {} MiB of GPU memory is in use",
@@ -317,6 +335,10 @@ fn place(own: &[String], gpus: &[Gpu]) -> String {
         .filter(|gpu| own.contains(&gpu.uuid))
         .map(|gpu| gpu.index.to_string())
         .collect();
+    if indexes.is_empty() {
+        // The setup has dropped it since.
+        return String::new();
+    }
     format!("on GPU {}, ", indexes.join(" and "))
 }
 

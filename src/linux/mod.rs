@@ -1,8 +1,11 @@
 mod input;
+mod keeper;
+mod processes;
 pub mod secret;
 mod tree;
 
 pub use input::is_waiting as input_is_waiting;
+pub use keeper::{KEEP, keep};
 pub use tree::{Tree, kill_leftovers};
 
 use crate::Result;
@@ -14,8 +17,45 @@ use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const SIGN_IN_UNIT: &str = "gpu-queue.service";
+const LONGEST_WAIT_FOR_DEATH: Duration = Duration::from_secs(10);
+
+static TOLD_TO_END: AtomicBool = AtomicBool::new(false);
+
+/// A caller that ignores SIGCHLD passes that on, and then no program can wait for another.
+pub fn expect_children() {
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
+/// From now on the signal that a sign-out or a shutdown sends only sets `is_told_to_end`.
+pub fn catch_end_signal() {
+    extern "C" fn note(_: i32) {
+        TOLD_TO_END.store(true, Ordering::Relaxed);
+    }
+    unsafe { libc::signal(libc::SIGTERM, note as *const () as libc::sighandler_t) };
+}
+
+pub fn is_told_to_end() -> bool {
+    TOLD_TO_END.load(Ordering::Relaxed)
+}
+
+/// Where this program is, or the one that an update put in its place.
+pub fn this_program() -> std::io::Result<PathBuf> {
+    let path = env::current_exe()?;
+    Ok(match path.to_str().and_then(|path| path.strip_suffix(" (deleted)")) {
+        Some(path) => path.into(),
+        None => path,
+    })
+}
+
+pub fn job_command(words: &[String]) -> std::io::Result<Command> {
+    let mut command = Command::new(this_program()?);
+    command.arg(KEEP).args(words);
+    Ok(command)
+}
 
 pub fn state_folder() -> Result<PathBuf> {
     base_folder("XDG_STATE_HOME", ".local/state")
@@ -39,6 +79,12 @@ pub fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
 
 /// Starts a command that goes on when the terminal it came from is closed.
 pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
+    // It must not keep what its first caller has open, such as a lock.
+    for entry in fs::read_dir("/proc/self/fd")?.flatten() {
+        if let Some(file @ 3..) = entry.file_name().to_str().and_then(|name| name.parse().ok()) {
+            unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
@@ -48,7 +94,7 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
     command.spawn().map(drop)
 }
 
-/// Not needed here: a shutdown signals the runner and its job at the same moment, and the runner dies of it.
+/// Not needed here: a shutdown tells the runner to end.
 pub fn is_shutting_down() -> bool {
     false
 }
@@ -73,12 +119,12 @@ pub fn set_sign_in_entry(wanted: bool) -> Result<()> {
         }
         return Ok(());
     }
-    fs::create_dir_all(&wants)?;
-    let program = env::current_exe()?.display().to_string();
-    // systemd gives these characters a meaning of their own.
-    let program = [("\\", "\\\\"), ("\"", "\\\""), ("%", "%%"), ("$", "$$")]
-        .iter()
-        .fold(program, |text, (from, to)| text.replace(from, to));
+    let program = this_program()?.display().to_string();
+    if program.contains(['\\', '"', '\'']) {
+        return Err(format!("systemd takes no program from a path with a quote or a backslash: {program}").into());
+    }
+    let program = program.replace('%', "%%");
+    fs::create_dir_all(&wants).map_err(|e| format!("cannot create {}: {e}", wants.display()))?;
     fs::write(
         &unit,
         format!("[Unit]\nDescription=Unfinished GPU queue jobs\n\n[Service]\nExecStart=\"{program}\" {RUN}\n"),
