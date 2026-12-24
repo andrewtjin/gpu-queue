@@ -1,9 +1,10 @@
 //! What the commands do. They only read and change the store; the runner acts on it.
 
+use crate::devices::{Choices, Devices, Gpu};
 use crate::runner::{self, CANCELLED, MARKER};
 use crate::store::{Job, Pause, Phase, Request, State, Store, now, session};
-use crate::{Result, input, vram};
-use std::fs::File;
+use crate::{Result, system};
+use std::fs::{self, File};
 use std::io::{Read, Write, stdout};
 use std::process::Command;
 use std::thread::sleep;
@@ -11,6 +12,34 @@ use std::time::Duration;
 
 const POLL: Duration = Duration::from_millis(250);
 const FINISHED_JOBS_SHOWN: usize = 5;
+
+pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
+    let (devices, gpus) = Devices::detect(choices)?;
+    store.register(&devices)?;
+    for (gpu, registered) in gpus.iter().zip(&devices.gpus) {
+        match registered.max_used_mib {
+            Some(limit) => say!(
+                "registered GPU {}, {}: free when less than {limit} of its {} MiB are in use",
+                gpu.index,
+                gpu.name,
+                gpu.total_mib.map_or("unknown".into(), |total| total.to_string())
+            ),
+            None => say!(
+                "registered GPU {}, {}: it does not report its memory use, so it counts as free when no job of this queue has it",
+                gpu.index,
+                gpu.name
+            ),
+        }
+    }
+    say!("The limits allow for what is in use right now. If that is unusual, run gpu setup again later.");
+    if fs::read_to_string("/proc/version").is_ok_and(|version| version.to_lowercase().contains("microsoft")) {
+        say!(
+            "This is WSL. A queue in Windows and a queue in WSL do not know of each other, so use only one of them; \
+             the one in Windows can run WSL commands."
+        );
+    }
+    Ok(0)
+}
 
 pub fn run(store: &Store, request: Request) -> Result<i32> {
     // A nested run would wait forever for the turn its own parent has.
@@ -20,9 +49,17 @@ pub fn run(store: &Store, request: Request) -> Result<i32> {
             .args(args)
             .status()
             .map_err(|e| format!("cannot start {program}: {e}"))?;
-        return Ok(status.code().unwrap_or(runner::GIVEN_UP));
+        return Ok(system::exit_code(status));
     }
-    if input::is_waiting()? {
+    let registered = store.devices()?.gpus.len();
+    if request.gpus > registered {
+        return Err(format!(
+            "the job needs {} GPUs, and gpu setup registered {registered}",
+            request.gpus
+        )
+        .into());
+    }
+    if system::input_is_waiting()? {
         tell!("gpu: a queued job gets no input, so nothing was queued; put it in a file that COMMAND reads");
         return Ok(2);
     }
@@ -53,7 +90,7 @@ fn follow_from(store: &Store, id: u64, offset: u64) -> Result<i32> {
         if let Phase::Finished { code } = job.phase {
             return Ok(code);
         }
-        let message = progress(&state, &job);
+        let message = progress(store, &state, &job);
         if message != last {
             tell!("gpu: {message}");
             last = message;
@@ -75,7 +112,7 @@ fn pass_on(log: &mut File) -> Result<()> {
     }
 }
 
-fn progress(state: &State, job: &Job) -> String {
+fn progress(store: &Store, state: &State, job: &Job) -> String {
     let ahead: Vec<&Job> = state
         .unfinished()
         .into_iter()
@@ -86,12 +123,25 @@ fn progress(state: &State, job: &Job) -> String {
         (Phase::Running { .. }, _) => "running".into(),
         _ if state.pause.is_some() => "waiting; the queue is paused until gpu resume".into(),
         (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), first.name),
-        (_, None) => format!("first in line, {}", starts_when(job)),
+        (_, None) => format!("first in line, {}", starts_when(store, job)),
     }
 }
 
-fn starts_when(job: &Job) -> String {
-    format!("starts when less than {} MiB of GPU memory is in use", job.max_used_mib)
+fn starts_when(store: &Store, job: &Job) -> String {
+    let devices = match store.devices() {
+        Ok(devices) => devices,
+        Err(error) => return format!("cannot start: {error}"),
+    };
+    match &devices.gpus[..] {
+        [only] => match only.max_used_mib {
+            Some(usual) => format!(
+                "starts when less than {} MiB of GPU memory is in use",
+                job.max_used_mib.unwrap_or(usual)
+            ),
+            None => "starts when the GPU is free".into(),
+        },
+        several => format!("starts when {} of the {} GPUs can be had", job.gpus, several.len()),
+    }
 }
 
 pub fn cancel(store: &Store, id: u64) -> Result<i32> {
@@ -138,14 +188,18 @@ pub fn pause(store: &Store, how: Pause) -> Result<i32> {
         })
     })?;
     say!("paused; nothing starts until gpu resume");
-    if let Some(job) = state.jobs.iter().find(|job| matches!(job.phase, Phase::Running { .. })) {
+    for job in state
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.phase, Phase::Running { .. }))
+    {
         say!(
             "job {} ({}) is frozen and keeps its GPU memory; gpu pause --stop frees it",
             job.id,
             job.name
         );
     }
-    print_gpu();
+    print_gpus(&gpus(store));
     Ok(0)
 }
 
@@ -187,40 +241,46 @@ fn wait_for_runner(store: &Store, done: impl Fn(&mut State) -> Result<bool>) -> 
 pub fn status(store: &Store) -> Result<i32> {
     runner::ensure(store)?;
     let state = store.read()?;
-    print_gpu();
-    if let Some(pid) = state.runner_pid
-        && store.claim_runner()?.is_none()
-    {
-        say!("runner: pid {pid}");
-    }
+    let gpus = gpus(store);
+    print_gpus(&gpus);
+    let gpus = gpus.unwrap_or_default();
     match state.pause {
         Some(Pause::Freeze) => say!("queue: paused until gpu resume"),
-        Some(Pause::Stop) => say!("queue: paused until gpu resume, running job stopped"),
+        Some(Pause::Stop) => say!("queue: paused until gpu resume, running jobs stopped"),
         None if state.unfinished().is_empty() => say!("queue: empty"),
         None => {}
     }
-    let mut wait_mins = 0;
+    let registered = store.devices().map_or(1, |devices| devices.gpus.len());
+    let mut free_in = vec![0; registered.max(1)];
     for job in state.unfinished() {
-        let (what, left) = match job.phase {
-            Phase::Running { since, frozen_at, .. } => {
-                let elapsed = frozen_at.unwrap_or_else(now).saturating_sub(since) / 60;
+        let what = match &job.phase {
+            Phase::Running {
+                since,
+                frozen_at,
+                gpus: own,
+                ..
+            } => {
+                let elapsed = frozen_at.unwrap_or_else(now).saturating_sub(*since) / 60;
+                take_turn(&mut free_in, job.gpus, job.mins.saturating_sub(elapsed));
                 let what = if frozen_at.is_some() { "frozen" } else { "running" };
-                (
-                    format!("{what}  {}  {elapsed} of ~{} min", job.name, job.mins),
-                    job.mins.saturating_sub(elapsed),
-                )
+                let place = if registered > 1 {
+                    place(own, &gpus)
+                } else {
+                    String::new()
+                };
+                format!("{what}  {}  {place}{elapsed} of ~{} min", job.name, job.mins)
             }
             _ => {
+                let wait_mins = take_turn(&mut free_in, job.gpus, job.mins);
                 let starts = match state.pause {
                     Some(_) => "starts after gpu resume".to_string(),
-                    None if state.unfinished()[0].id == job.id => starts_when(job),
+                    None if wait_mins == 0 => starts_when(store, job),
                     None => format!("starts in ~{wait_mins} min"),
                 };
-                (format!("waiting  {}  ~{} min, {starts}", job.name, job.mins), job.mins)
+                format!("waiting  {}  ~{} min, {starts}", job.name, job.mins)
             }
         };
         say!("{:>4}  {what}  {}", job.id, job.dir.display());
-        wait_mins += left;
     }
     let finished: Vec<(&Job, i32)> = state
         .jobs
@@ -241,14 +301,40 @@ pub fn status(store: &Store) -> Result<i32> {
     Ok(0)
 }
 
-fn print_gpu() {
-    match vram::read() {
-        Ok(gpu) => say!(
-            "GPU: {} of {} MiB used, {}% busy",
-            gpu.used_mib,
-            gpu.total_mib,
-            gpu.busy_percent
-        ),
-        Err(error) => say!("GPU: {error}"),
+/// Gives a job the GPUs that are free first and returns in how many minutes that is.
+fn take_turn(free_in: &mut [u64], gpus: usize, mins: u64) -> u64 {
+    free_in.sort_unstable();
+    let count = gpus.min(free_in.len());
+    let own = &mut free_in[..count];
+    let start = own.last().copied().unwrap_or(0);
+    own.fill(start + mins);
+    start
+}
+
+fn place(own: &[String], gpus: &[Gpu]) -> String {
+    let indexes: Vec<String> = gpus
+        .iter()
+        .filter(|gpu| own.contains(&gpu.uuid))
+        .map(|gpu| gpu.index.to_string())
+        .collect();
+    format!("on GPU {}, ", indexes.join(" and "))
+}
+
+fn gpus(store: &Store) -> Result<Vec<Gpu>> {
+    store.devices()?.read()
+}
+
+fn print_gpus(gpus: &Result<Vec<Gpu>>) {
+    let gpus = match gpus {
+        Ok(gpus) => gpus,
+        Err(error) => return say!("GPU: {error}"),
+    };
+    for gpu in gpus {
+        let memory = match (gpu.used_mib, gpu.total_mib) {
+            (Some(used), Some(total)) => format!("{used} of {total} MiB used"),
+            _ => "memory use not reported".into(),
+        };
+        let busy = gpu.busy_percent.map_or(String::new(), |busy| format!(", {busy}% busy"));
+        say!("GPU {}: {memory}{busy}", gpu.index);
     }
 }

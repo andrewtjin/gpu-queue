@@ -1,20 +1,23 @@
-//! A job's environment can hold tokens, so it is saved encrypted for this Windows account.
+//! Files encrypted for this Windows account.
 
+use std::fs;
 use std::io::{Error, Result};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
-pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
-    convert(data, |input, output| unsafe {
+pub fn save(path: &Path, data: &[u8]) -> Result<()> {
+    let encrypted = convert(data, |input, output| unsafe {
         CryptProtectData(input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, output)
-    })
+    })?;
+    fs::write(path, encrypted)
 }
 
-pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-    convert(data, |input, output| unsafe {
+pub fn load(path: &Path) -> Result<Vec<u8>> {
+    convert(&fs::read(path)?, |input, output| unsafe {
         CryptUnprotectData(
             input,
             null_mut(),

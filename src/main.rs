@@ -14,47 +14,57 @@ macro_rules! tell {
 }
 
 mod client;
-mod input;
+mod devices;
+mod process;
 mod runner;
-mod secret;
 mod store;
-mod tree;
-mod vram;
-mod wsl;
 
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod system;
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod system;
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("gpu runs on Windows and Linux, the systems NVIDIA has drivers for");
+
+use devices::Choices;
 use std::process::exit;
 use store::{Pause, Request, Store};
 
 const USAGE: &str = "\
-One queue for this machine's NVIDIA GPU. Jobs run one at a time, first come first served.
+One queue for this computer's NVIDIA GPUs. A job has its GPU to itself, first come first served.
 
-  gpu run --name NAME --mins N [--max-used-mib M] -- COMMAND [ARGS...]
+  gpu setup [--only 0,2] [--max-used-mib M] [--nvidia-smi PATH]
+                         register the GPUs; once per computer, while no work is on them
+  gpu run --name NAME --mins N [--gpus N] [--max-used-mib M] -- COMMAND [ARGS...]
   gpu status
   gpu wait ID            follow a job again, for example after a restart
   gpu cancel ID
-  gpu first ID           put a waiting job at the front; does not stop the running job
-  gpu pause [--stop]     freeze the running job and start nothing new
+  gpu first ID           put a waiting job at the front; does not stop a running job
+  gpu pause [--stop]     freeze the running jobs and start nothing new
   gpu resume
 
 run queues COMMAND, follows its output and exits with its exit code. The job starts when its
-turn comes and GPU memory in use is below M MiB (default 2500). N is your estimate in whole
-minutes; it is shown to others and not enforced. The job belongs to a background runner, so
-it continues if the gpu run command is stopped; gpu cancel stops it. COMMAND gets no input;
-give it a file instead. Whatever COMMAND started is killed when COMMAND exits, except a
-detached Linux process with a cleared environment. For WSL: gpu run ... -- wsl -e COMMAND
+turn comes and a GPU is free: no job of the queue has it, and other programs use less of its
+memory than the limit from gpu setup, or than M MiB. --gpus asks for more than one. --mins is
+your estimate in whole minutes; it is shown to others and not enforced. On a computer with
+several GPUs, CUDA_VISIBLE_DEVICES tells COMMAND which it got.
 
-After a reboot or a crash, an unfinished job is started again from its first line once you
+The job belongs to a background runner, so it continues if the gpu run command is stopped;
+gpu cancel stops it. COMMAND gets no input; give it a file instead. Whatever COMMAND started is
+killed when COMMAND exits. For WSL on Windows: gpu run ... -- wsl -e COMMAND
+
+After a restart or a crash, an unfinished job is started again from its first line once you
 sign in, so COMMAND should resume from its own checkpoint. GPU_QUEUE_START is 1 on the first
 start and higher on later ones. After 5 interruptions the job is given up.
 
-pause keeps the job's progress and its GPU memory. pause --stop frees the memory: the job is
-stopped, and resume starts it again as after a reboot.
+pause keeps a job's progress and its GPU memory. pause --stop frees the memory: the job is
+stopped, and resume starts it again as after a restart.
 
 Agents: first, pause and resume affect other sessions' jobs, so ask the user before using them.
 
 Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130 cancelled.";
-
-const DEFAULT_MAX_USED_MIB: u64 = 2500;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -74,6 +84,10 @@ fn dispatch(args: &[String]) -> Result<i32> {
     }
     let store = Store::open()?;
     match words[..] {
+        ["setup", ..] => match parse_setup(&args[1..]) {
+            Ok(choices) => client::setup(&store, choices),
+            Err(message) => usage_error(&message),
+        },
         ["run", ..] => match parse_run(&args[1..]) {
             Ok(request) => client::run(&store, request),
             Err(message) => usage_error(&message),
@@ -101,8 +115,26 @@ fn job_id(text: &str) -> u64 {
         .unwrap_or_else(|_| usage_error(&format!("{text} is not a job id")))
 }
 
+fn parse_setup(args: &[String]) -> std::result::Result<Choices, String> {
+    let mut choices = Choices::default();
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or(format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--only" => {
+                let indexes = value()?.split(',').map(|index| whole_number(flag, index.trim()));
+                choices.only = indexes.collect::<std::result::Result<_, _>>()?;
+            }
+            "--max-used-mib" => choices.max_used_mib = Some(whole_number(flag, value()?)?.into()),
+            "--nvidia-smi" => choices.nvidia_smi = Some(value()?.into()),
+            _ => return Err(format!("unexpected {flag}")),
+        }
+    }
+    Ok(choices)
+}
+
 fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
-    let (mut name, mut mins, mut max_used_mib) = (None, None, DEFAULT_MAX_USED_MIB);
+    let (mut name, mut mins, mut gpus, mut max_used_mib) = (None, None, 1, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         if flag == "--" {
@@ -112,7 +144,8 @@ fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
         match flag.as_str() {
             "--name" => name = Some(value()?.clone()),
             "--mins" => mins = Some(whole_number(flag, value()?)?),
-            "--max-used-mib" => max_used_mib = whole_number(flag, value()?)?,
+            "--gpus" => gpus = whole_number(flag, value()?)?,
+            "--max-used-mib" => max_used_mib = Some(whole_number(flag, value()?)?.into()),
             _ => return Err(format!("unexpected {flag}; the command goes after --")),
         }
     }
@@ -120,21 +153,24 @@ fn parse_run(args: &[String]) -> std::result::Result<Request, String> {
     if name.trim().is_empty() || name.contains(char::is_control) {
         return Err("--name must be one line of text".into());
     }
+    if gpus == 0 {
+        return Err("--gpus must be at least 1".into());
+    }
     let command: Vec<String> = args.cloned().collect();
     if command.is_empty() {
         return Err("no command after --".into());
     }
     Ok(Request {
         name,
-        mins: mins.ok_or("--mins is required")?,
+        mins: mins.ok_or("--mins is required")?.into(),
+        gpus: gpus as usize,
         max_used_mib,
         command,
     })
 }
 
-fn whole_number(flag: &str, value: &str) -> std::result::Result<u64, String> {
+fn whole_number(flag: &str, value: &str) -> std::result::Result<u32, String> {
     value
-        .parse::<u32>()
-        .map(u64::from)
+        .parse()
         .map_err(|_| format!("{flag} needs a whole number, got {value}"))
 }

@@ -1,12 +1,14 @@
 //! The queue as it is on disk. Every change is made under one lock and replaces the state
 //! file whole, so a power cut leaves either the old queue or the new one.
 
-use crate::{Result, secret};
+use crate::Result;
+use crate::devices::Devices;
+use crate::system::{self, secret};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DIR_VARIABLE: &str = "GPU_QUEUE_DIR";
@@ -17,13 +19,15 @@ pub type Environment = BTreeMap<String, String>;
 pub struct Request {
     pub name: String,
     pub mins: u64,
-    pub max_used_mib: u64,
+    pub gpus: usize,
+    pub max_used_mib: Option<u64>,
     pub command: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub pause: Option<Pause>,
+    /// For whoever looks into a fault by hand. It outlives a runner that is killed.
     pub runner_pid: Option<u32>,
     last_id: u64,
     /// Waiting jobs run in this order.
@@ -41,7 +45,9 @@ pub struct Job {
     pub id: u64,
     pub name: String,
     pub mins: u64,
-    pub max_used_mib: u64,
+    pub gpus: usize,
+    /// Replaces the registered limit of whichever GPU the job gets.
+    pub max_used_mib: Option<u64>,
     pub command: Vec<String>,
     pub dir: PathBuf,
     /// The Claude session that queued the job, if one did.
@@ -60,6 +66,8 @@ pub enum Phase {
         since: u64,
         frozen_at: Option<u64>,
         cancel: bool,
+        /// The ids of the GPUs it has.
+        gpus: Vec<String>,
     },
     Finished {
         code: i32,
@@ -74,11 +82,22 @@ impl State {
             .ok_or_else(|| format!("there is no job {id}").into())
     }
 
-    /// The running job, then the waiting ones in the order they will run.
+    /// The running jobs, then the waiting ones in the order they will start.
     pub fn unfinished(&self) -> Vec<&Job> {
         let mut jobs: Vec<&Job> = self.jobs.iter().filter(|job| !job.is_finished()).collect();
         jobs.sort_by_key(|job| job.phase == Phase::Waiting);
         jobs
+    }
+
+    pub fn taken_gpus(&self) -> Vec<String> {
+        self.jobs
+            .iter()
+            .filter_map(|job| match &job.phase {
+                Phase::Running { gpus, .. } => Some(gpus.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
     }
 
     pub fn next_waiting(&mut self) -> Option<&mut Job> {
@@ -108,9 +127,9 @@ impl Store {
     pub fn open() -> Result<Store> {
         let dir = match std::env::var_os(DIR_VARIABLE) {
             Some(dir) => PathBuf::from(dir),
-            None => Path::new(&std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("gpu-queue"),
+            None => system::state_folder()?.join("gpu-queue"),
         };
-        fs::create_dir_all(&dir)?;
+        system::create_private_folder(&dir)?;
         Ok(Store { dir })
     }
 
@@ -124,13 +143,32 @@ impl Store {
         let _guard = self.lock()?;
         let mut state = self.load()?;
         let result = change(&mut state)?;
-        let new = self.dir.join("state.new");
+        self.replace("state", &state)?;
+        Ok(result)
+    }
+
+    pub fn register(&self, devices: &Devices) -> Result<()> {
+        let _guard = self.lock()?;
+        self.replace("devices", devices)
+    }
+
+    pub fn devices(&self) -> Result<Devices> {
+        match fs::read(self.dir.join("devices.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| format!("run gpu setup again: {e}"))?),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                Err("no GPU is registered on this computer yet; run gpu setup".into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn replace(&self, name: &str, content: &impl Serialize) -> Result<()> {
+        let new = self.dir.join(format!("{name}.new"));
         let mut file = File::create(&new)?;
-        file.write_all(&serde_json::to_vec_pretty(&state)?)?;
+        file.write_all(&serde_json::to_vec_pretty(content)?)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(new, self.dir.join("state.json"))?;
-        Ok(result)
+        Ok(fs::rename(new, self.dir.join(format!("{name}.json")))?)
     }
 
     pub fn submit(&self, request: Request) -> Result<u64> {
@@ -141,17 +179,19 @@ impl Store {
             };
             environment.insert(name, value);
         }
-        let environment = secret::protect(&serde_json::to_vec(&environment)?)?;
+        let environment = serde_json::to_vec(&environment)?;
         let dir = std::env::current_dir()?;
         self.update(|state| {
             state.last_id += 1;
             let id = state.last_id;
-            fs::write(self.environment_path(id), environment)?;
+            // It can hold tokens.
+            secret::save(&self.environment_path(id), &environment)?;
             File::create(self.log_path(id))?;
             state.jobs.push(Job {
                 id,
                 name: request.name,
                 mins: request.mins,
+                gpus: request.gpus,
                 max_used_mib: request.max_used_mib,
                 command: request.command,
                 dir,
@@ -166,8 +206,7 @@ impl Store {
     }
 
     pub fn environment(&self, id: u64) -> std::io::Result<Environment> {
-        let bytes = secret::unprotect(&fs::read(self.environment_path(id))?)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(serde_json::from_slice(&secret::load(&self.environment_path(id))?)?)
     }
 
     /// Ends a job. `note` goes to its log, where whoever follows it will see it.
@@ -243,6 +282,19 @@ impl Store {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// Windows ignores case in the names of environment variables.
+pub fn take(environment: &mut Environment, name: &str) -> Option<String> {
+    let is_it = |key: &&String| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            *key == name
+        }
+    };
+    let name = environment.keys().find(is_it)?.clone();
+    environment.remove(&name)
 }
 
 pub fn session() -> Option<String> {

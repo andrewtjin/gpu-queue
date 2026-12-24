@@ -1,10 +1,31 @@
 //! Linux processes are not in the job's Windows process tree, so they are found by the
 //! marker in their environment.
 
+use crate::store::{Environment, take};
 use std::process::{Command, Stdio};
 
 const SIGNAL_MARKED: &str =
     r#"grep -lsF "$1" /proc/[0-9]*/environ | while IFS=/ read -r _ _ pid _; do kill -"$2" "$pid"; done"#;
+
+/// Lets WSL see `names`, besides what the job's own WSLENV lists.
+pub fn share(environment: &mut Environment, names: &[&str]) {
+    let given = take(environment, "WSLENV").unwrap_or_default();
+    let mut entries: Vec<&str> = names.to_vec();
+    entries.extend(
+        given
+            .split(':')
+            .filter(|entry| !entry.is_empty() && !names.contains(&name(entry))),
+    );
+    // WSL sets a variable that is listed but missing to empty text; an empty CUDA_VISIBLE_DEVICES hides every GPU.
+    entries.retain(|entry| environment.keys().any(|key| key.eq_ignore_ascii_case(name(entry))));
+    let entries = entries.join(":");
+    environment.insert("WSLENV".into(), entries);
+}
+
+/// An entry can have flags after its name, as in NAME/p.
+fn name(entry: &str) -> &str {
+    entry.split('/').next().unwrap_or(entry)
+}
 
 pub fn signal(marker: &str, signal: &str) {
     for distribution in running_distributions() {

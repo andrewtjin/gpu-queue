@@ -1,0 +1,103 @@
+# gpu
+
+One queue for a computer's NVIDIA GPUs, for people and coding agents that share them. Whoever needs
+a GPU puts `gpu run` in front of the command. Each job gets a GPU to itself, first come first served.
+
+```
+gpu run --name train --mins 40 -- python train.py
+gpu status
+```
+
+It runs on Windows and Linux with any GPU that `nvidia-smi` lists. There is no service to keep running:
+a background process exists only while a job is unfinished.
+
+## Set up a computer
+
+1. Install the NVIDIA driver and [Rust](https://rustup.rs) 1.89 or later.
+2. Install the program:
+
+   ```
+   cargo install --git https://github.com/andrewtjin/gpu-queue
+   ```
+
+3. Register the GPUs while no work is on them:
+
+   ```
+   gpu setup
+   ```
+
+`gpu setup` finds every GPU and notes how much memory is normally in use on it, so that a desktop does
+not make a GPU look busy. A GPU counts as free while other programs use up to about 2,000 MiB more than
+that. Run it again after a change of cards, or to choose:
+
+| Option | Effect |
+|---|---|
+| `--only 0,2` | Register only these GPUs, by their `nvidia-smi` number |
+| `--max-used-mib M` | A GPU is free when less than M MiB are in use |
+| `--nvidia-smi PATH` | Where `nvidia-smi` is, if it is not on `PATH` |
+
+## Use
+
+| Command | Effect |
+|---|---|
+| `gpu run --name NAME --mins N -- COMMAND` | Queue COMMAND, follow its output, exit with its exit code |
+| `gpu run ... --gpus 2 -- COMMAND` | The same with two GPUs |
+| `gpu status` | What is running, waiting and finished |
+| `gpu wait ID` | Follow a job again |
+| `gpu cancel ID` | Stop a job, or take it out of the queue |
+| `gpu first ID` | Move a waiting job to the front |
+| `gpu pause` | Freeze the running jobs where they are; they keep their GPU memory |
+| `gpu pause --stop` | Stop the running jobs and free the memory; they start again on resume |
+| `gpu resume` | Go on |
+
+`gpu help` has the details. In short:
+
+- A job goes on when the command that queued it is stopped, or its terminal is closed.
+- After a restart of the computer, an unfinished job starts again once you sign in. Your program should
+  continue from its own checkpoint; `GPU_QUEUE_START` tells it which start this is.
+- With several GPUs, a job sees only its own, through `CUDA_VISIBLE_DEVICES`. No job overtakes one that
+  is waiting for more GPUs.
+
+## Coding agents
+
+Tell them to use it, for example in `CLAUDE.md` or `AGENTS.md`:
+
+> Run anything that uses the GPU through `gpu run --name NAME --mins N -- COMMAND`. Ask before
+> `gpu first`, `gpu pause` or `gpu resume`.
+
+An agent can cancel only the jobs of its own session. To have Claude Code ask you before an agent moves
+its job up or pauses the queue, and to hide the GPUs from commands that skip the queue, add this to
+`~/.claude/settings.json`:
+
+```json
+{
+  "env": { "CUDA_VISIBLE_DEVICES": "-1" },
+  "permissions": {
+    "ask": [
+      "Bash(gpu first:*)", "Bash(gpu pause:*)", "Bash(gpu resume:*)",
+      "PowerShell(gpu first:*)", "PowerShell(gpu pause:*)", "PowerShell(gpu resume:*)"
+    ]
+  }
+}
+```
+
+Jobs in the queue still see the GPU. Both are reminders and not locks: a script can get around them.
+
+## Limits
+
+- **GPUs that do not report their memory use**, such as those that share the computer's memory: the
+  queue knows only of its own jobs, not of other programs.
+- **GPUs split with MIG** count as one GPU.
+- **WSL:** install it in Windows and queue Linux commands with `gpu run ... -- wsl -e COMMAND`. A second
+  queue inside WSL would not know of the first.
+- **Several users** of one computer each have their own queue. A queue still waits while another user's
+  program fills the GPU's memory.
+- **Linux** starts unfinished jobs again through a systemd user unit. Without systemd, run `gpu status`
+  after a restart. To start them before anyone signs in, run `loginctl enable-linger` once.
+- **Git Bash** cannot open `/dev/stderr` or `/dev/stdout` by name in a job. Write `>&2` instead of
+  `> /dev/stderr`.
+
+## Work on it
+
+`cargo test` runs the real program with a stand-in for `nvidia-smi`, so it needs no GPU and touches none.
+It needs Python, and on Windows Git Bash; the WSL tests run where WSL has a distribution.
