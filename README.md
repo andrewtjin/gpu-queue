@@ -13,7 +13,8 @@ a background process exists only while a job is unfinished.
 
 ## Set up a computer
 
-1. Install the NVIDIA driver and [Rust](https://rustup.rs) 1.89 or later.
+1. Install the NVIDIA driver and [Rust](https://rustup.rs) 1.89 or later. On Linux, Rust also needs a C
+   linker, for example from `sudo apt install gcc`.
 2. Install the program:
 
    ```
@@ -53,10 +54,15 @@ that. Run it again after a change of cards, or to choose:
 `gpu help` has the details. In short:
 
 - A job goes on when the command that queued it is stopped, or its terminal is closed.
+- Everything a job started ends with it.
+- A job gets no input. In a loop over a list, add `< /dev/null` to `gpu run`, or it takes the list for the
+  job's input and refuses it.
 - After a restart of the computer, an unfinished job starts again once you sign in. Your program should
   continue from its own checkpoint; `GPU_QUEUE_START` tells it which start this is.
 - With several GPUs, a job sees only its own, through `CUDA_VISIBLE_DEVICES`. No job overtakes one that
   is waiting for more GPUs.
+- The queue and the output of each job are in `%LOCALAPPDATA%\gpu-queue` on Windows and in
+  `~/.local/state/gpu-queue` on Linux.
 
 ## Coding agents
 
@@ -92,8 +98,11 @@ Jobs in the queue still see the GPU. Both are reminders and not locks: a script 
   queue inside WSL would not know of the first.
 - **Several users** of one computer each have their own queue. A queue still waits while another user's
   program fills the GPU's memory.
-- **Linux** starts unfinished jobs again through a systemd user unit. Without systemd, run `gpu status`
-  after a restart. To start them before anyone signs in, run `loginctl enable-linger` once.
+- **Restarts on Linux** go through a systemd user unit. Without systemd, run `gpu status` after a restart.
+  A job that a sign-in started again stops when you sign out, and goes on at the next sign-in. On a server,
+  run `loginctl enable-linger` once: jobs then start with the computer and do not depend on who is signed in.
+- **`umask` and `ulimit`** on Linux come from the command that started the background process, not from
+  each `gpu run`. Set them inside COMMAND if they matter.
 - **Git Bash** cannot open `/dev/stderr` or `/dev/stdout` by name in a job. Write `>&2` instead of
   `> /dev/stderr`.
 
