@@ -290,7 +290,8 @@ fn setup_explains_what_it_cannot_register() {
         busy.contains("GPU 0 has 4100 of 8000 MiB in use") && busy.contains("--max-used-mib"),
         "{busy}"
     );
-    assert!(queue.setup(&["--max-used-mib", "5000"]).finished().status.success());
+    let chosen = queue.setup(&["--max-used-mib", "5000"]).finished();
+    assert!(chosen.status.success() && !text(&chosen).contains("in use right now"));
     assert!(queue.run("a", "pass").finished().status.success());
     queue.set_cards(&["NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."]);
     let failed = refusal(&mut queue.setup(&[]));

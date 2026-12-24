@@ -22,6 +22,7 @@ pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
                 .into(),
         );
     }
+    let is_measured = choices.max_used_mib.is_none();
     let (devices, gpus, failed) = Devices::detect(choices)?;
     store.register(&devices)?;
     for line in failed {
@@ -42,7 +43,9 @@ pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
             ),
         }
     }
-    say!("The limits allow for what is in use right now. If that is unusual, run gpu setup again later.");
+    if is_measured {
+        say!("The limits allow for what is in use right now. If that is unusual, run gpu setup again later.");
+    }
     if let Err(error) = runner::try_sign_in_entry(store) {
         say!("After a restart, run gpu status to start unfinished jobs again; it cannot happen by itself: {error}");
     }
