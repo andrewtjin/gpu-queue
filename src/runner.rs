@@ -21,6 +21,8 @@ const GPU_ORDER: &str = "CUDA_DEVICE_ORDER";
 const TICK: Duration = Duration::from_millis(250);
 const MEMORY_CHECK_EVERY: Duration = Duration::from_secs(2);
 const MOST_INTERRUPTIONS: u32 = 5;
+/// What a job has at a sign-out before it is killed; systemd kills the runner after 90 seconds.
+const TIME_TO_SAVE: Duration = Duration::from_secs(60);
 pub const GIVEN_UP: i32 = 125;
 pub const CANCELLED: i32 = 130;
 
@@ -192,7 +194,9 @@ fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim:
             if !state.unfinished().is_empty() {
                 return Ok(());
             }
-            set_sign_in_entry(false)?;
+            if let Err(error) = set_sign_in_entry(false) {
+                note_fault(store, &error.to_string());
+            }
             state.runner_pid = None;
             // Released under the store's lock, so whoever queues the next job sees that no runner is left.
             *claim = None;
@@ -205,7 +209,7 @@ fn tick(store: &Store, active: &mut Vec<Active>, check: &mut MemoryCheck, claim:
             saved.map(|()| false)
         };
     }
-    if system::is_told_to_end() {
+    if system::told_to_end().is_some() {
         return Ok(active.is_empty());
     }
     if state.pause.is_some() {
@@ -311,24 +315,27 @@ fn supervise(store: &Store, running: &mut Active) -> Result<bool> {
         );
         return Ok(false);
     };
-    let must_end = system::is_told_to_end();
+    let told_to_end = system::told_to_end();
+    let mut must_stop = running.killed || told_to_end.is_some_and(|since| since > TIME_TO_SAVE);
     if !running.killed
         && let Some(code) = running.process.exit_code()?
     {
-        // A job that a shutdown ended is unfinished, not failed.
-        if code == 0 || !(must_end || system::is_shutting_down()) {
-            running.process.kill()?;
-            store.finish(id, code, None)?;
-            return Ok(false);
-        }
-        if !must_end {
-            return Ok(true);
+        match told_to_end {
+            // The job was told too. It may have saved and left, so even 0 does not mean that it is done.
+            Some(_) => must_stop = true,
+            // A job that a shutdown ended is unfinished, not failed.
+            None if code != 0 && system::is_shutting_down() => return Ok(true),
+            None => {
+                running.process.kill()?;
+                store.finish(id, code, None)?;
+                return Ok(false);
+            }
         }
     }
     let Phase::Running { frozen_at, cancel, .. } = job.phase else {
         return Err(format!("job {id} is running but not marked so").into());
     };
-    if cancel || running.killed || must_end || state.pause == Some(Pause::Stop) {
+    if cancel || must_stop || state.pause == Some(Pause::Stop) {
         running.killed = true;
         running.process.kill()?;
         // The cancel may have come while the job was being killed, so it is read again here.
@@ -342,7 +349,7 @@ fn supervise(store: &Store, running: &mut Active) -> Result<bool> {
         })?;
         if cancelled {
             store.finish(id, CANCELLED, Some("cancelled"))?;
-        } else if must_end {
+        } else if told_to_end.is_some() {
             store.note(
                 id,
                 "stopped by a sign-out or a shutdown; it starts again at the next sign-in",

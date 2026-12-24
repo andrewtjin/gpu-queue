@@ -1,6 +1,6 @@
 //! A job's main process and everything it started, all below one keeper process.
 
-use super::processes::{descendants, first_argument_is, marked, signal};
+use super::processes::{descendants, first_argument_is, is_stopped_or_gone, marked, signal};
 use super::{KEEP, LONGEST_WAIT_FOR_DEATH, exit_code};
 use std::collections::HashSet;
 use std::io::Result;
@@ -29,6 +29,10 @@ impl Tree {
     }
 
     pub fn kill(&mut self) -> Result<()> {
+        if self.keeper.try_wait()?.is_none() {
+            // The job may have stopped its parent.
+            signal(&[self.keeper.id() as i32], libc::SIGCONT);
+        }
         // This closes the keeper's input first, and that makes it end the job.
         let status = self.keeper.wait()?;
         if status.signal().is_some() {
@@ -46,13 +50,28 @@ impl Tree {
             let mut new = descendants(self.keeper.id());
             new.retain(|id| frozen.insert(*id));
             looks_in_vain = if new.is_empty() { looks_in_vain + 1 } else { 0 };
-            signal(&new, libc::SIGSTOP);
+            new.into_iter().for_each(stop);
         }
         Ok(())
     }
 
     pub fn thaw(&mut self) {
-        signal(&descendants(self.keeper.id()), libc::SIGCONT);
+        let mut children_first = descendants(self.keeper.id());
+        children_first.reverse();
+        signal(&children_first, libc::SIGCONT);
+    }
+}
+
+/// Returns once the process has stopped, so that it does not see its children stop after it. A shell with job
+/// control would take them for ended and go on.
+fn stop(id: i32) {
+    signal(&[id], libc::SIGSTOP);
+    // One that is in a driver call stops later.
+    for _ in 0..20 {
+        if is_stopped_or_gone(id) {
+            return;
+        }
+        sleep(Duration::from_millis(1));
     }
 }
 

@@ -334,3 +334,22 @@ pub fn assert_output_of_two_starts(output: &Output) {
         "characters are missing or doubled in {output}"
     );
 }
+
+/// A shell with job control takes a step that stops for one that has ended, and starts the next beside it.
+pub fn assert_pause_keeps_job_control(bash: &[&str]) {
+    let queue = Queue::new();
+    let script = "set -m
+sh -c 'n=0; while [ ! -e go ]; do n=$((n+1)); echo $n > count; sleep 0.02; done'
+echo x > second";
+    let client = queue.job("a", FREE, &[bash, &["-c", script]].concat()).spawn().unwrap();
+    queue.wait_for_file("count");
+    for round in 1..=8 {
+        queue.ok(&["pause"]);
+        queue.ok(&["resume"]);
+        sleep(Duration::from_millis(100));
+        assert!(!queue.path("second").exists(), "round {round}");
+    }
+    fs::write(queue.path("go"), "").unwrap();
+    assert_eq!(finish(client).status.code(), Some(0));
+    assert_eq!(queue.read("second"), "x");
+}

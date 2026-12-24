@@ -18,9 +18,18 @@ const LOOK_EVERY_MS: i32 = 50;
 pub fn keep(command: &[String]) -> Result<i32> {
     unsafe {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
-        // A sign-out signals it together with the job, which it must outlive. The job would inherit an
-        // ignored signal, but not a handler.
-        for number in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // It must outlive the job, which may signal its parent, and a sign-out, which signals both. The job
+        // would inherit an ignored signal, but not a handler.
+        let harmless = [
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+            libc::SIGALRM,
+        ];
+        for number in harmless {
             libc::signal(number, do_nothing as *const () as libc::sighandler_t);
         }
     }

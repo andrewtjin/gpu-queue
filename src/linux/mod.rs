@@ -17,8 +17,9 @@ use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SIGN_IN_UNIT: &str = "gpu-queue.service";
 const LONGEST_WAIT_FOR_DEATH: Duration = Duration::from_secs(10);
@@ -30,7 +31,7 @@ pub fn expect_children() {
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
 }
 
-/// From now on the signal that a sign-out or a shutdown sends only sets `is_told_to_end`.
+/// From now on the signal that a sign-out or a shutdown sends only starts `told_to_end`.
 pub fn catch_end_signal() {
     extern "C" fn note(_: i32) {
         TOLD_TO_END.store(true, Ordering::Relaxed);
@@ -38,8 +39,12 @@ pub fn catch_end_signal() {
     unsafe { libc::signal(libc::SIGTERM, note as *const () as libc::sighandler_t) };
 }
 
-pub fn is_told_to_end() -> bool {
-    TOLD_TO_END.load(Ordering::Relaxed)
+/// How long ago this program was told to end.
+pub fn told_to_end() -> Option<Duration> {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    TOLD_TO_END
+        .load(Ordering::Relaxed)
+        .then(|| SINCE.get_or_init(Instant::now).elapsed())
 }
 
 /// Where this program is, or the one that an update put in its place.
@@ -127,7 +132,9 @@ pub fn set_sign_in_entry(wanted: bool) -> Result<()> {
     fs::create_dir_all(&wants).map_err(|e| format!("cannot create {}: {e}", wants.display()))?;
     fs::write(
         &unit,
-        format!("[Unit]\nDescription=Unfinished GPU queue jobs\n\n[Service]\nExecStart=\"{program}\" {RUN}\n"),
+        format!(
+            "[Unit]\nDescription=Unfinished GPU queue jobs\n\n[Service]\nExecStart=\"{program}\" {RUN}\nTimeoutStopSec=90\n"
+        ),
     )?;
     except(ErrorKind::AlreadyExists, symlink(&unit, link))?;
     Ok(())

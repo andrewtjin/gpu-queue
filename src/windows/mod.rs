@@ -14,6 +14,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
@@ -67,8 +68,8 @@ pub fn job_command(words: &[String]) -> std::io::Result<Command> {
 }
 
 /// Windows ends the runner without a word.
-pub fn is_told_to_end() -> bool {
-    false
+pub fn told_to_end() -> Option<Duration> {
+    None
 }
 
 /// Windows ends the job's processes before the runner during a shutdown.

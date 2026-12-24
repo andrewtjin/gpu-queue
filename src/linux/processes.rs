@@ -1,29 +1,27 @@
 //! What /proc tells about the living processes.
 
-use std::collections::HashSet;
 use std::fs;
 
 struct Entry {
     id: i32,
     parent: i32,
+    state: char,
 }
 
-/// Everything that a process started, directly or through others.
+/// Everything that a process started, directly or through others. Parents come before their children.
 pub fn descendants(ancestor: u32) -> Vec<i32> {
-    let all = living();
-    let mut found = HashSet::from([ancestor as i32]);
-    loop {
-        let children: Vec<i32> = all
-            .iter()
-            .filter(|entry| found.contains(&entry.parent) && !found.contains(&entry.id))
-            .map(|entry| entry.id)
-            .collect();
-        if children.is_empty() {
-            found.remove(&(ancestor as i32));
-            return found.into_iter().collect();
-        }
-        found.extend(children);
+    let mut left = living();
+    let mut family = vec![ancestor as i32];
+    let mut next = 0;
+    while next < family.len() {
+        let parent = family[next];
+        family.extend(
+            left.extract_if(.., |entry| entry.parent == parent)
+                .map(|entry| entry.id),
+        );
+        next += 1;
     }
+    family.split_off(1)
 }
 
 /// The processes with this text in the environment they were started with.
@@ -46,19 +44,25 @@ pub fn signal(ids: &[i32], signal: i32) {
     }
 }
 
+pub fn is_stopped_or_gone(id: i32) -> bool {
+    read(id).is_none_or(|entry| entry.state == 'T')
+}
+
 fn living() -> Vec<Entry> {
     let Ok(folder) = fs::read_dir("/proc") else {
         return Vec::new();
     };
     folder
-        .filter_map(|entry| {
-            let id: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
-            // The program's name comes before these fields, in brackets, and may hold anything.
-            let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
-            let state = fields.next()?;
-            let parent = fields.next()?.parse().ok()?;
-            (!matches!(state, "Z" | "X")).then_some(Entry { id, parent })
-        })
+        .filter_map(|entry| read(entry.ok()?.file_name().to_str()?.parse().ok()?))
         .collect()
+}
+
+/// None if the process is dead.
+fn read(id: i32) -> Option<Entry> {
+    let stat = fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+    // The program's name comes before these fields, in brackets, and may hold anything.
+    let mut fields = stat[stat.rfind(')')? + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let parent = fields.next()?.parse().ok()?;
+    (!matches!(state, 'Z' | 'X')).then_some(Entry { id, parent, state })
 }

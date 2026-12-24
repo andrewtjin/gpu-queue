@@ -4,8 +4,14 @@
 use crate::store::{Environment, take};
 use std::process::{Command, Stdio};
 
-const SIGNAL_MARKED: &str =
-    r#"grep -lsF "$1" /proc/[0-9]*/environ | while IFS=/ read -r _ _ pid _; do kill -"$2" "$pid"; done"#;
+/// Parents stop before their children and go on after them; a shell with job control that sees a child stop
+/// takes it for ended. The ids stand in for the order in which they started.
+const SIGNAL_MARKED: &str = r#"
+[ "$2" = CONT ] && order=-rn || order=-n
+grep -lsF "$1" /proc/[0-9]*/environ | cut -d / -f 3 | sort $order | while read -r pid; do
+    kill -"$2" "$pid"
+    [ "$2" != STOP ] || grep -q '^State:.T' "/proc/$pid/status" || sleep 0.01
+done"#;
 
 /// Lets WSL see `names`, besides what the job's own WSLENV lists.
 pub fn share(environment: &mut Environment, names: &[&str]) {

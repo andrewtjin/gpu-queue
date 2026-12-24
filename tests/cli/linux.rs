@@ -1,7 +1,7 @@
 use crate::queue::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -101,6 +101,72 @@ fn a_job_dies_with_its_runner_even_if_no_command_follows() {
     wait_until("the job to be dead", || !queue.is_locked("busy"));
 }
 
+fn sign_out(queue: &Queue, mut client: Child) {
+    client.kill().unwrap();
+    client.wait().unwrap();
+    sleep(Duration::from_millis(700));
+    // systemd signals all processes at the same moment.
+    let ended = Command::new("pkill")
+        .args(["-TERM", "-s", &queue.runner()])
+        .status()
+        .unwrap();
+    assert!(ended.success());
+    wait_until("the runner to end", || !queue.is_locked("runner.lock"));
+    let state = queue.read("state.json");
+    assert!(
+        state.contains("\"Waiting\"") && state.contains("\"interruptions\": 0"),
+        "{state}"
+    );
+}
+
+#[test]
+fn a_job_has_time_to_save_at_a_sign_out_and_is_not_done_because_it_left_cleanly() {
+    let queue = Queue::new();
+    let script = "import signal
+def save(*_): time.sleep(1.5); add('saved', 'x'); sys.exit(0)
+if START == '1': signal.signal(signal.SIGTERM, save); add('ready', 'x'); time.sleep(60)
+print('start', START)";
+    let client = queue.start("a", "running", script);
+    queue.wait_for_file("ready");
+    sign_out(&queue, client);
+    assert_eq!(queue.read("saved"), "x");
+    assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(0));
+    assert!(queue.read("1.log").ends_with("start 2"));
+}
+
+#[test]
+fn a_pause_does_not_end_a_step_of_a_script_with_job_control() {
+    assert_pause_keeps_job_control(&["bash"]);
+}
+
+#[test]
+fn a_job_that_signals_its_parent_disturbs_nothing() {
+    let queue = Queue::new();
+    let script = "kill -USR1 $PPID; kill -ALRM $PPID; exit 5";
+    let output = queue.job("a", FREE, &["sh", "-c", script]).finished();
+    assert_eq!(output.status.code(), Some(5));
+    let script = "kill -STOP $PPID; echo x > ready; sleep 60";
+    let client = queue.job("b", FREE, &["sh", "-c", script]).spawn().unwrap();
+    queue.wait_for_file("ready");
+    queue.ok(&["cancel", "2"]);
+    assert_eq!(finish(client).status.code(), Some(130));
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_is_named() {
+    let queue = Queue::new();
+    let set_mode = |mode| fs::set_permissions(queue.folder(), PermissionsExt::from_mode(mode)).unwrap();
+    queue.ok(&["pause"]);
+    set_mode(0o500);
+    let refused = [queue.gpu(&["resume"]), queue.run("a", "pass").finished()];
+    set_mode(0o700);
+    let folder = queue.folder().to_str().unwrap();
+    for output in refused {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(folder), "{error}");
+    }
+}
+
 #[test]
 fn a_job_that_a_sign_out_or_a_shutdown_stops_goes_on_later_without_a_mark_against_it() {
     let queue = Queue::new();
@@ -109,21 +175,9 @@ fn a_job_that_a_sign_out_or_a_shutdown_stops_goes_on_later_without_a_mark_agains
 print('start', START, flush=True)
 if START == '1': scatter(); add('ready', 'x'); time.sleep(60)",
     );
-    let mut client = queue.start("a", "running", &script);
+    let client = queue.start("a", "running", &script);
     queue.wait_for_file("ready");
-    client.kill().unwrap();
-    client.wait().unwrap();
-    sleep(Duration::from_millis(700));
-    let runner = queue.runner();
-    // systemd signals all processes at the same moment.
-    let ended = Command::new("pkill").args(["-TERM", "-s", &runner]).status().unwrap();
-    assert!(ended.success());
-    wait_until("the runner to end", || !queue.is_locked("runner.lock"));
-    let state = queue.read("state.json");
-    assert!(
-        state.contains("\"Waiting\"") && state.contains("\"interruptions\": 0"),
-        "{state}"
-    );
+    sign_out(&queue, client);
     assert!(!queue.is_locked("busy"));
     assert_eq!(living_strays(&queue), [""; 0]);
     assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(0));
@@ -215,30 +269,66 @@ fn an_unfinished_job_leaves_a_sign_in_entry_that_continues_it() {
     assert!(!link.exists() && link.symlink_metadata().is_err());
 }
 
+/// A home folder of its own, for a queue in the default folder.
+struct Home(TempDir);
+
+impl Home {
+    fn new() -> Home {
+        let home = Home(TempDir::new().unwrap());
+        let stand_in = home.0.path().join("nvidia-smi");
+        fs::write(&stand_in, format!("#!/bin/sh\necho '{CARD}'\n")).unwrap();
+        fs::set_permissions(&stand_in, PermissionsExt::from_mode(0o755)).unwrap();
+        home
+    }
+
+    fn setup(&self, queue: &Queue) -> String {
+        let setup = self.gpu(queue, &["setup"]).env("PATH", self.0.path()).finished();
+        assert!(setup.status.success());
+        text(&setup)
+    }
+
+    fn gpu(&self, queue: &Queue, args: &[&str]) -> Command {
+        let mut command = queue.command(args);
+        command.env_remove("GPU_QUEUE_DIR");
+        command.env("XDG_CONFIG_HOME", self.0.path().join("config"));
+        command.env("XDG_STATE_HOME", self.0.path().join("state"));
+        command
+    }
+}
+
 #[test]
 fn jobs_run_where_no_sign_in_entry_can_be_made_and_the_setup_says_so() {
-    let home = TempDir::new().unwrap();
-    let queue = Queue::new();
-    let config = home.path().join("config");
-    fs::write(&config, "a file in place of the folder").unwrap();
-    let stand_in = home.path().join("nvidia-smi");
-    fs::write(&stand_in, format!("#!/bin/sh\necho '{CARD}'\n")).unwrap();
-    fs::set_permissions(&stand_in, PermissionsExt::from_mode(0o755)).unwrap();
-    let gpu = |args: &[&str]| {
-        let mut command = queue.command(args);
-        command.env_remove("GPU_QUEUE_DIR").env("XDG_CONFIG_HOME", &config);
-        command.env("XDG_STATE_HOME", home.path().join("state"));
-        command.finished()
-    };
-    let setup = gpu(&["setup", "--nvidia-smi", stand_in.to_str().unwrap()]);
-    assert!(setup.status.success());
-    assert!(
-        text(&setup).contains("After a restart, run gpu status"),
-        "{}",
-        text(&setup)
-    );
-    let output = gpu(&["run", "--name", "a", "--mins", "1", "--", "echo", "hi"]);
+    let (home, queue) = (Home::new(), Queue::new());
+    fs::write(home.0.path().join("config"), "a file in place of the folder").unwrap();
+    let setup = home.setup(&queue);
+    assert!(setup.contains("After a restart, run gpu status"), "{setup}");
+    let output = home
+        .gpu(&queue, &["run", "--name", "a", "--mins", "1", "--", "echo", "hi"])
+        .finished();
     assert_eq!((text(&output).as_str(), output.status.code()), ("hi", Some(0)));
+}
+
+#[test]
+fn the_runner_ends_although_its_sign_in_entry_cannot_be_removed() {
+    let (home, queue) = (Home::new(), Queue::new());
+    home.setup(&queue);
+    let client = home
+        .gpu(&queue, &["run", "--name", "a", "--mins", "1", "--"])
+        .args(python("add('ready', 'x'); wait_for('go')"))
+        .spawn()
+        .unwrap();
+    queue.wait_for_file("ready");
+    let wants = home.0.path().join("config/systemd/user/default.target.wants");
+    fs::set_permissions(&wants, PermissionsExt::from_mode(0o500)).unwrap();
+    fs::write(queue.path("go"), "").unwrap();
+    let output = finish(client);
+    let claim = fs::File::open(home.0.path().join("state/gpu-queue/runner.lock")).unwrap();
+    let has_ended = (0..60).any(|_| {
+        sleep(Duration::from_millis(50));
+        claim.try_lock().is_ok()
+    });
+    fs::set_permissions(&wants, PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(output.status.success() && has_ended);
 }
 
 #[test]

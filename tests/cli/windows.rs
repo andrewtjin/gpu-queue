@@ -225,3 +225,10 @@ fn a_wsl_job_keeps_the_output_of_both_streams_and_of_its_earlier_starts() {
     queue.stop_and_resume_after("starts");
     assert_output_of_two_starts(&finish(client));
 }
+
+#[test]
+fn a_pause_does_not_end_a_step_of_a_wsl_script_with_job_control() {
+    if has_wsl() {
+        assert_pause_keeps_job_control(&["wsl", "-e", "bash"]);
+    }
+}

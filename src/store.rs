@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DIR_VARIABLE: &str = "GPU_QUEUE_DIR";
@@ -164,7 +164,7 @@ impl Store {
 
     fn replace(&self, name: &str, content: &impl Serialize) -> Result<()> {
         let new = self.dir.join(format!("{name}.new"));
-        let mut file = File::create(&new)?;
+        let mut file = File::create(&new).map_err(|e| cannot_write(&new, &e))?;
         file.write_all(&serde_json::to_vec_pretty(content)?)?;
         file.sync_all()?;
         drop(file);
@@ -185,7 +185,8 @@ impl Store {
             state.last_id += 1;
             let id = state.last_id;
             // It can hold tokens.
-            secret::save(&self.environment_path(id), &environment)?;
+            let path = self.environment_path(id);
+            secret::save(&path, &environment).map_err(|e| cannot_write(&path, &e))?;
             File::create(self.log_path(id))?;
             state.jobs.push(Job {
                 id,
@@ -269,7 +270,7 @@ impl Store {
     fn lock_file(&self, name: &str) -> Result<File> {
         let path = self.dir.join(name);
         let file = OpenOptions::new().write(true).create(true).truncate(false).open(&path);
-        Ok(file.map_err(|e| format!("cannot open {}: {e}", path.display()))?)
+        Ok(file.map_err(|e| cannot_write(&path, &e))?)
     }
 
     fn load(&self) -> Result<State> {
@@ -280,6 +281,10 @@ impl Store {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn cannot_write(path: &Path, error: &std::io::Error) -> String {
+    format!("cannot write {}: {error}", path.display())
 }
 
 /// Windows ignores case in the names of environment variables.
