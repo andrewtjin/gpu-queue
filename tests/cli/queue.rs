@@ -338,7 +338,9 @@ pub fn assert_output_of_two_starts(output: &Output) {
 /// A shell with job control takes a step that stops for one that has ended, and starts the next beside it.
 pub fn assert_pause_keeps_job_control(bash: &[&str]) {
     let queue = Queue::new();
+    // With many processes, a wrong order leaves the shell time to look before the step has gone on.
     let script = "set -m
+for i in $(seq 100); do sleep 100 & done
 sh -c 'n=0; while [ ! -e go ]; do n=$((n+1)); echo $n > count; sleep 0.02; done'
 echo x > second";
     let client = queue.job("a", FREE, &[bash, &["-c", script]].concat()).spawn().unwrap();
