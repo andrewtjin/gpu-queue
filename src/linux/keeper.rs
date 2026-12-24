@@ -3,7 +3,7 @@
 //! keeper's input or dies.
 
 use super::processes::{descendants, signal};
-use super::{LONGEST_WAIT_FOR_DEATH, exit_code};
+use super::{LONGEST_WAIT_FOR_DEATH, catch_end_signal, exit_code, told_to_end};
 use crate::Result;
 use crate::runner::GIVEN_UP;
 use std::io::pipe;
@@ -21,7 +21,6 @@ pub fn keep(command: &[String]) -> Result<i32> {
         // It must outlive the job, which may signal its parent, and a sign-out, which signals both. The job
         // would inherit an ignored signal, but not a handler.
         let harmless = [
-            libc::SIGTERM,
             libc::SIGINT,
             libc::SIGHUP,
             libc::SIGQUIT,
@@ -33,6 +32,7 @@ pub fn keep(command: &[String]) -> Result<i32> {
             libc::signal(number, do_nothing as *const () as libc::sighandler_t);
         }
     }
+    catch_end_signal();
     let main = match start(command) {
         Ok(id) => id,
         Err(error) => {
@@ -47,7 +47,8 @@ pub fn keep(command: &[String]) -> Result<i32> {
         match unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
             // No process is left.
             -1 => break,
-            0 if code.is_some() || runner_let_go() => {
+            // At a sign-out a script dies at once, while a program it started may still be saving.
+            0 if (code.is_some() && told_to_end().is_none()) || runner_let_go() => {
                 // One that is stuck in a driver call dies later.
                 if ending.get_or_insert_with(Instant::now).elapsed() > LONGEST_WAIT_FOR_DEATH {
                     break;

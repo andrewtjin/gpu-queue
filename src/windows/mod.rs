@@ -10,7 +10,7 @@ pub use wsl::share as share_with_wsl;
 use crate::Result;
 use crate::runner::START;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -75,6 +75,11 @@ pub fn told_to_end() -> Option<Duration> {
 /// Windows ends the job's processes before the runner during a shutdown.
 pub fn is_shutting_down() -> bool {
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Windows does not delete a folder that a program works in.
+pub fn is_still_at(_: &File, _: &Path) -> bool {
+    true
 }
 
 pub fn is_held_by_another_program(error: &std::io::Error) -> bool {

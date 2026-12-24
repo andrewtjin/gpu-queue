@@ -11,9 +11,9 @@ pub use tree::{Tree, kill_leftovers};
 use crate::Result;
 use crate::runner::RUN;
 use std::env;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, Metadata};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -102,6 +102,16 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 /// Not needed here: a shutdown tells the runner to end.
 pub fn is_shutting_down() -> bool {
     false
+}
+
+/// False once the file was deleted, even if another has its place now.
+pub fn is_still_at(file: &File, path: &Path) -> bool {
+    let id = |about: Metadata| (about.dev(), about.ino());
+    match (file.metadata(), path.metadata()) {
+        (Ok(held), Ok(found)) => id(held) == id(found),
+        (_, Err(error)) => error.kind() != ErrorKind::NotFound,
+        _ => true,
+    }
 }
 
 /// Linux lets programs share any file.

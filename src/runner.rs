@@ -77,10 +77,12 @@ pub fn run(store: &Store) -> Result<()> {
     }
     let mut last_fault = String::new();
     loop {
+        if claim.as_ref().is_some_and(|claim| !store.is_claimed_by(claim)) {
+            return Ok(());
+        }
         match tick(store, &mut active, &mut check, &mut claim) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(_) if store.dir.try_exists().is_ok_and(|exists| !exists) => return Ok(()),
             Err(error) => {
                 // Exiting would kill the running jobs over what may be a passing fault.
                 let fault = error.to_string();

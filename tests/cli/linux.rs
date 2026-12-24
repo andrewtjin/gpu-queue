@@ -101,13 +101,22 @@ fn a_job_dies_with_its_runner_even_if_no_command_follows() {
     wait_until("the job to be dead", || !queue.is_locked("busy"));
 }
 
+/// A process and everything below it.
+fn family(id: &str) -> Vec<String> {
+    let children = Command::new("pgrep").args(["-P", id]).output().unwrap();
+    let mut all = vec![id.to_string()];
+    all.extend(text(&children).lines().flat_map(family));
+    all
+}
+
 fn sign_out(queue: &Queue, mut client: Child) {
     client.kill().unwrap();
     client.wait().unwrap();
     sleep(Duration::from_millis(700));
     // systemd signals all processes at the same moment.
-    let ended = Command::new("pkill")
-        .args(["-TERM", "-s", &queue.runner()])
+    let ended = Command::new("kill")
+        .arg("-TERM")
+        .args(family(&queue.runner()))
         .status()
         .unwrap();
     assert!(ended.success());
@@ -121,17 +130,24 @@ fn sign_out(queue: &Queue, mut client: Child) {
 
 #[test]
 fn a_job_has_time_to_save_at_a_sign_out_and_is_not_done_because_it_left_cleanly() {
-    let queue = Queue::new();
-    let script = "import signal
+    let [program, option, script] = python(
+        "import signal
 def save(*_): time.sleep(1.5); add('saved', 'x'); sys.exit(0)
 if START == '1': signal.signal(signal.SIGTERM, save); add('ready', 'x'); time.sleep(60)
-print('start', START)";
-    let client = queue.start("a", "running", script);
-    queue.wait_for_file("ready");
-    sign_out(&queue, client);
-    assert_eq!(queue.read("saved"), "x");
-    assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(0));
-    assert!(queue.read("1.log").ends_with("start 2"));
+print('start', START)",
+    );
+    let direct = [program.as_str(), &option, &script];
+    // The shell dies of the signal at once.
+    let in_a_script = ["sh", "-c", "python3 -c \"$0\"; echo done", &script];
+    for command in [&direct[..], &in_a_script] {
+        let queue = Queue::new();
+        let client = queue.job("a", FREE, command).spawn().unwrap();
+        queue.wait_for_file("ready");
+        sign_out(&queue, client);
+        assert_eq!(queue.read("saved"), "x", "{command:?}");
+        assert_eq!(queue.gpu(&["wait", "1"]).status.code(), Some(0));
+        assert!(queue.read("1.log").contains("start 2"));
+    }
 }
 
 #[test]
@@ -329,6 +345,26 @@ fn the_runner_ends_although_its_sign_in_entry_cannot_be_removed() {
     });
     fs::set_permissions(&wants, PermissionsExt::from_mode(0o700)).unwrap();
     assert!(output.status.success() && has_ended);
+}
+
+#[test]
+fn a_queue_that_is_reset_while_a_job_runs_leaves_the_next_job_alone() {
+    let (home, queue) = (Home::new(), Queue::new());
+    home.setup(&queue);
+    let run = |script: &str| {
+        let mut command = home.gpu(&queue, &["run", "--name", "a", "--mins", "1", "--"]);
+        command.args(python(script));
+        command
+    };
+    let old = run("hold(); add('ready', 'x'); time.sleep(60)").spawn().unwrap();
+    queue.wait_for_file("ready");
+    let state = home.0.path().join("state/gpu-queue");
+    wait_until("the folder to be deleted", || fs::remove_dir_all(&state).is_ok());
+    home.setup(&queue);
+    let new = run("time.sleep(3); print('new ran')").finished();
+    assert_eq!((text(&new).as_str(), new.status.code()), ("new ran", Some(0)));
+    assert!(!queue.is_locked("busy"));
+    finish(old);
 }
 
 #[test]

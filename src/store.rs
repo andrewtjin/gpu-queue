@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DIR_VARIABLE: &str = "GPU_QUEUE_DIR";
 const FINISHED_JOBS_KEPT: usize = 100;
+const CLAIM: &str = "runner.lock";
 
 pub type Environment = BTreeMap<String, String>;
 
@@ -254,9 +255,14 @@ impl Store {
         self.dir.join(format!("{id}.env"))
     }
 
+    /// False once the folder was deleted. What is there now belongs to another runner.
+    pub fn is_claimed_by(&self, claim: &File) -> bool {
+        system::is_still_at(claim, &self.dir.join(CLAIM))
+    }
+
     /// Held by the runner for as long as it lives. None if another runner has it.
     pub fn claim_runner(&self) -> Result<Option<File>> {
-        let file = self.lock_file("runner.lock")?;
+        let file = self.lock_file(CLAIM)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(TryLockError::WouldBlock) => Ok(None),
