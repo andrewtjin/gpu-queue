@@ -37,7 +37,7 @@ impl Queue {
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         )
         .unwrap();
-        let output = queue.setup(&[]).output().unwrap();
+        let output = queue.setup(&[]).finished();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         queue
     }
@@ -90,7 +90,7 @@ impl Queue {
     }
 
     pub fn gpu(&self, args: &[&str]) -> Output {
-        finish(self.command(args).spawn().unwrap())
+        self.command(args).finished()
     }
 
     pub fn ok(&self, args: &[&str]) -> String {
@@ -226,6 +226,17 @@ pub fn wait_for_message(client: &mut Child, message: &str) {
         seen += &String::from_utf8_lossy(&chunk[..length]);
     }
     client.stderr = Some(errors);
+}
+
+pub trait Finish {
+    /// Like output(), but fails if the command does not end.
+    fn finished(&mut self) -> Output;
+}
+
+impl Finish for Command {
+    fn finished(&mut self) -> Output {
+        finish(self.spawn().unwrap())
+    }
 }
 
 pub fn finish(child: Child) -> Output {

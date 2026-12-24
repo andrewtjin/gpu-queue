@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 fn passes_through_output_and_exit_code() {
     let queue = Queue::new();
     let script = "print('hello', flush=True); print('oops', file=sys.stderr); sys.exit(7)";
-    let output = queue.run("a", script).output().unwrap();
+    let output = queue.run("a", script).finished();
     assert_eq!(text(&output).lines().collect::<Vec<_>>(), ["hello", "oops"]);
     assert_eq!(output.status.code(), Some(7));
     let status = queue.ok(&["status"]);
@@ -192,13 +192,7 @@ add('log', 'long')";
 #[test]
 fn only_the_session_that_queued_a_job_or_the_user_cancels_it() {
     let queue = Queue::new();
-    let as_session = |name: &str, args: &[&str]| {
-        queue
-            .command(args)
-            .env("CLAUDE_CODE_SESSION_ID", name)
-            .output()
-            .unwrap()
-    };
+    let as_session = |name: &str, args: &[&str]| queue.command(args).env("CLAUDE_CODE_SESSION_ID", name).finished();
     let mut clients = vec![queue.start("user", "running", "time.sleep(60)")];
     for name in ["mine", "mine-too"] {
         clients.push(
@@ -229,7 +223,7 @@ fn only_the_session_that_queued_a_job_or_the_user_cancels_it() {
 fn processes_left_behind_are_killed_when_the_job_ends() {
     let queue = Queue::new();
     let script = "child(\"hold(); add('ready', 'x'); time.sleep(60)\"); wait_for('ready')";
-    assert!(queue.run("a", script).output().unwrap().status.success());
+    assert!(queue.run("a", script).finished().status.success());
     assert!(!queue.is_locked("busy"));
 }
 
@@ -257,14 +251,7 @@ fn a_job_starts_once_its_gpu_has_enough_free_memory_and_says_what_it_waits_for()
 fn a_job_can_set_its_own_memory_limit() {
     let queue = Queue::new();
     queue.set_cards(&["0, GPU-a, 5000, 8000, 0, Test GPU"]);
-    assert!(
-        queue
-            .job("a", "5001", &[PYTHON, "-c", ""])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    assert!(queue.job("a", "5001", &[PYTHON, "-c", ""]).finished().status.success());
     let mut client = queue.job("b", "5000", &[PYTHON, "-c", ""]).spawn().unwrap();
     wait_for_message(&mut client, "starts when less than 5000 MiB");
     sleep(Duration::from_secs(3));
@@ -275,7 +262,7 @@ fn a_job_can_set_its_own_memory_limit() {
 fn nothing_is_queued_before_the_setup() {
     let queue = Queue::new();
     fs::remove_file(queue.path("devices.json")).unwrap();
-    let refused = queue.run("a", "pass").output().unwrap();
+    let refused = queue.run("a", "pass").finished();
     assert_eq!(refused.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("run gpu setup"));
     let status = queue.ok(&["status"]);
@@ -289,7 +276,7 @@ fn nothing_is_queued_before_the_setup() {
 fn setup_explains_what_it_cannot_register() {
     let queue = Queue::new();
     let refusal = |command: &mut Command| {
-        let output = command.output().unwrap();
+        let output = command.finished();
         assert_eq!(output.status.code(), Some(125));
         String::from_utf8_lossy(&output.stderr).to_string()
     };
@@ -303,15 +290,8 @@ fn setup_explains_what_it_cannot_register() {
         busy.contains("GPU 0 has 4100 of 8000 MiB in use") && busy.contains("--max-used-mib"),
         "{busy}"
     );
-    assert!(
-        queue
-            .setup(&["--max-used-mib", "5000"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(queue.run("a", "pass").output().unwrap().status.success());
+    assert!(queue.setup(&["--max-used-mib", "5000"]).finished().status.success());
+    assert!(queue.run("a", "pass").finished().status.success());
     queue.set_cards(&["NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."]);
     let failed = refusal(&mut queue.setup(&[]));
     assert!(failed.contains("couldn't communicate"), "{failed}");
@@ -322,7 +302,7 @@ fn a_gpu_that_reports_nothing_about_itself_is_shared_out_by_the_queue_alone() {
     for unknown in ["[N/A]", "[Not Supported]"] {
         let queue = Queue::new();
         queue.set_cards(&[&format!("0, GPU-a, {unknown}, {unknown}, {unknown}, Test GPU")]);
-        let output = queue.setup(&[]).output().unwrap();
+        let output = queue.setup(&[]).finished();
         assert!(text(&output).contains("does not report its memory use"));
         let first = queue.start("a", "running", "hold(); wait_for('go')");
         let second = queue.start("b", "waiting", "hold()");
@@ -427,14 +407,14 @@ fn only_registered_gpus_are_used_and_a_failed_one_does_not_stop_the_others() {
     let queue = Queue::with_cards(&TWO_CARDS);
     let failed = "Unable to determine the device handle for GPU 0000:01:00.0: Unknown Error";
     queue.set_cards(&[failed, TWO_CARDS[1], "2, GPU-c, 0, 8000, 0, Test GPU"]);
-    let output = queue.run("a", SHOW_GPUS).output().unwrap();
+    let output = queue.run("a", SHOW_GPUS).finished();
     assert_eq!(text(&output), "1 PCI_BUS_ID");
     queue.set_cards(&TWO_CARDS);
-    assert!(queue.setup(&["--only", "1"]).output().unwrap().status.success());
-    let output = queue.run("a", SHOW_GPUS).output().unwrap();
+    assert!(queue.setup(&["--only", "1"]).finished().status.success());
+    let output = queue.run("a", SHOW_GPUS).finished();
     assert_eq!(text(&output), "1 PCI_BUS_ID");
     let mut too_many = queue.command(&["run", "--name", "a", "--mins", "1", "--gpus", "2", "--"]);
-    let refused = too_many.args(python("pass")).output().unwrap();
+    let refused = too_many.args(python("pass")).finished();
     assert_eq!(refused.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("needs 2 GPUs, and gpu setup registered 1"));
 }
@@ -446,8 +426,7 @@ fn only_the_job_sees_a_hidden_gpu() {
         let output = queue
             .run("a", SHOW_GPUS)
             .env("CUDA_VISIBLE_DEVICES", outside)
-            .output()
-            .unwrap();
+            .finished();
         assert_eq!(text(&output), inside);
     }
 }
@@ -474,7 +453,7 @@ fn finds_a_program_relative_to_the_folder_it_was_queued_from() {
         ("/bin/true", "./local")
     };
     fs::copy(original, folder.join(local)).unwrap();
-    let output = queue.job("a", FREE, &[local]).current_dir(&folder).output().unwrap();
+    let output = queue.job("a", FREE, &[local]).current_dir(&folder).finished();
     assert!(output.status.success(), "{}", text(&output));
 }
 
@@ -498,7 +477,7 @@ fn bad_usage_and_missing_programs_are_reported() {
     ] {
         assert_eq!(queue.gpu(args).status.code(), Some(2), "{args:?}");
     }
-    let missing = queue.job("a", FREE, &["no-such-program"]).output().unwrap();
+    let missing = queue.job("a", FREE, &["no-such-program"]).finished();
     assert_eq!(missing.status.code(), Some(125));
     assert!(text(&missing).contains("cannot start no-such-program"));
     assert_eq!(queue.gpu(&["wait", "99"]).status.code(), Some(125));
@@ -604,8 +583,7 @@ fn a_job_from_a_deleted_queue_is_stopped_and_does_not_end_a_new_one() {
     fs::remove_file(queue.path("state.json")).unwrap();
     let new = queue
         .run("new", "hold(); time.sleep(2); print('new ran'); sys.exit(7)")
-        .output()
-        .unwrap();
+        .finished();
     assert_eq!((text(&new).as_str(), new.status.code()), ("new ran", Some(7)));
     finish(old);
 }
@@ -613,7 +591,7 @@ fn a_job_from_a_deleted_queue_is_stopped_and_does_not_end_a_new_one() {
 #[test]
 fn a_job_that_ends_after_a_hundred_later_ones_keeps_its_exit_code() {
     let queue = Queue::new();
-    assert!(queue.run("first", "pass").output().unwrap().status.success());
+    assert!(queue.run("first", "pass").finished().status.success());
     queue.ok(&["pause"]);
     let client = queue.start("late", "waiting", "sys.exit(7)");
     queue.edit_state(|state| {
@@ -646,8 +624,8 @@ fn piped_input_is_refused_and_a_job_reads_end_of_input() {
     let from_file = queue
         .job("a", FREE, &[PYTHON, "-"])
         .stdin(fs::File::open(queue.path("input")).unwrap())
-        .output();
-    assert_eq!(from_file.unwrap().status.code(), Some(2));
+        .finished();
+    assert_eq!(from_file.status.code(), Some(2));
     let script = "print(sys.stdin.isatty(), repr(sys.stdin.read()))";
     let mut empty = queue.run("a", script).stdin(Stdio::piped()).spawn().unwrap();
     drop(empty.stdin.take());

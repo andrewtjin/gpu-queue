@@ -53,8 +53,7 @@ fn output_of_git_bash_programs_is_kept() {
             FREE,
             &[bash, "-c", "echo one; echo two >&2; /usr/bin/echo three; exit 3"],
         )
-        .output()
-        .unwrap();
+        .finished();
     assert_eq!(text(&output).lines().collect::<Vec<_>>(), ["one", "two", "three"]);
     assert_eq!(output.status.code(), Some(3));
 }
@@ -83,7 +82,7 @@ fn a_job_whose_log_is_held_by_another_program_waits_and_nothing_runs_beside_it()
 #[test]
 fn a_job_ends_although_an_old_log_cannot_be_deleted() {
     let queue = Queue::new();
-    assert!(queue.run("first", "pass").output().unwrap().status.success());
+    assert!(queue.run("first", "pass").finished().status.success());
     queue.ok(&["pause"]);
     let client = queue.start("late", "waiting", "sys.exit(7)");
     queue.edit_state(|state| {
@@ -207,7 +206,7 @@ fn a_wsl_job_sees_its_own_gpus_and_what_its_environment_shares() {
             let mut job = queue.command(&["run", "--name", "w", "--mins", "1", "--", "wsl", "-e", "sh", "-c", show]);
             job.env_remove("WSLENV").env(name, shared);
             job.env("OTHER", "kept").env("Cuda_Visible_Devices", "-1");
-            assert_eq!(text(&job.output().unwrap()), seen);
+            assert_eq!(text(&job.finished()), seen);
         }
     }
 }
