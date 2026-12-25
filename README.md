@@ -79,7 +79,7 @@ its job up or pauses the queue, and to hide the GPUs from commands that skip the
 
 ```json
 {
-  "env": { "CUDA_VISIBLE_DEVICES": "-1" },
+  "env": { "CUDA_VISIBLE_DEVICES": "-1", "WSLENV": "CUDA_VISIBLE_DEVICES" },
   "permissions": {
     "ask": [
       "Bash(gpu first:*)", "Bash(gpu pause:*)", "Bash(gpu resume:*)",
@@ -89,7 +89,8 @@ its job up or pauses the queue, and to hide the GPUs from commands that skip the
 }
 ```
 
-Jobs in the queue still see the GPU. Both are reminders and not locks: a script can get around them.
+`WSLENV` hides the GPUs from commands in WSL too. Jobs in the queue still see them. All of this is a
+reminder and not a lock: a script can get around it.
 
 ## Limits
 
@@ -107,7 +108,8 @@ Jobs in the queue still see the GPU. Both are reminders and not locks: a script 
 - **`umask` and `ulimit`** on Linux come from the command that started the background process, not from
   each `gpu run`. Set them inside COMMAND if they matter.
 - **Git Bash** cannot open `/dev/stderr` or `/dev/stdout` by name in a job. Write `>&2` instead of
-  `> /dev/stderr`.
+  `> /dev/stderr`. It also turns an argument that starts with a Linux path into a Windows path. Put
+  `MSYS_NO_PATHCONV=1` in front, as in `MSYS_NO_PATHCONV=1 gpu run ... -- wsl -e /home/me/train.sh`.
 
 ## Work on it
 
