@@ -450,7 +450,7 @@ fn only_registered_gpus_are_used_and_a_failed_one_does_not_stop_the_others() {
 #[test]
 fn only_the_job_sees_a_hidden_gpu() {
     let queue = Queue::new();
-    for (outside, inside) in [("-1", "unset unset"), ("0", "0 unset")] {
+    for (outside, inside) in [("-1", "unset unset"), ("", "unset unset"), ("0", "0 unset")] {
         let output = queue
             .run("a", SHOW_GPUS)
             .env("CUDA_VISIBLE_DEVICES", outside)

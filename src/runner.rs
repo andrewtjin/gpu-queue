@@ -302,8 +302,8 @@ fn launch(
         // CUDA numbers the fastest GPU 0 unless told to count as nvidia-smi does.
         environment.insert(GPU_ORDER.into(), "PCI_BUS_ID".into());
     }
-    // -1 hides the GPUs from everything that does not go through the queue.
-    if let Some(value) = visible.or(given.filter(|value| value != "-1")) {
+    // -1, or empty text on Linux, hides the GPUs from everything that does not go through the queue.
+    if let Some(value) = visible.or(given.filter(|value| !["", "-1"].contains(&value.as_str()))) {
         environment.insert(VISIBLE_GPUS.into(), value);
     }
     #[cfg(windows)]
