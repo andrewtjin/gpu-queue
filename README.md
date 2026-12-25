@@ -89,8 +89,9 @@ its job up or pauses the queue, and to hide the GPUs from commands that skip the
 }
 ```
 
-`WSLENV` hides the GPUs from commands in WSL too. Jobs in the queue still see them. All of this is a
-reminder and not a lock: a script can get around it.
+`WSLENV` hides the GPUs from commands in WSL too. A few Linux programs, such as vllm, do not load with -1;
+start those with `CUDA_VISIBLE_DEVICES=` (empty), which hides the GPUs as well. Jobs in the queue still see
+them. All of this is a reminder and not a lock: a script can get around it.
 
 ## Limits
 
