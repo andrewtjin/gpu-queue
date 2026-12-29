@@ -85,13 +85,19 @@ fn main() {
 
 fn dispatch(args: &[String]) -> Result<i32> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    if matches!(words[..], ["help" | "--help" | "-h"]) {
-        say!("{USAGE}");
-        return Ok(0);
-    }
     #[cfg(target_os = "linux")]
     if let [system::KEEP, _, ..] = words[..] {
         return system::keep(&args[1..]);
+    }
+    // What follows the -- belongs to the job's command.
+    let mut own = words.iter().take_while(|word| **word != "--");
+    if words.first() == Some(&"help") || own.any(|word| ["--help", "-h"].contains(word)) {
+        say!("{USAGE}");
+        return Ok(0);
+    }
+    if matches!(words[..], ["--version" | "-V"]) {
+        say!("gpu {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
     }
     let store = Store::open()?;
     match words[..] {

@@ -308,6 +308,9 @@ pub fn status(store: &Store) -> Result<i32> {
         None => {}
     }
     let registered = registered(store);
+    let registered_ids: Vec<String> = store.devices().map_or(Vec::new(), |devices| {
+        devices.gpus.into_iter().map(|gpu| gpu.uuid).collect()
+    });
     let left = registered.saturating_sub(state.taken_gpus().len());
     let mut free_in = vec![0; registered.max(1)];
     for job in state.unfinished() {
@@ -319,7 +322,9 @@ pub fn status(store: &Store) -> Result<i32> {
                 ..
             } => {
                 let elapsed = frozen_at.unwrap_or_else(now).saturating_sub(*since) / 60;
-                take_turn(&mut free_in, job.gpus, job.mins.saturating_sub(elapsed));
+                // No waiting job gets a GPU that the setup has dropped since.
+                let kept = own.iter().filter(|id| registered_ids.contains(id)).count();
+                take_turn(&mut free_in, kept, job.mins.saturating_sub(elapsed));
                 let what = if frozen_at.is_some() { "frozen" } else { "running" };
                 let place = if registered > 1 {
                     place(own, &gpus)

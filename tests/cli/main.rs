@@ -500,7 +500,8 @@ fn bad_usage_and_missing_programs_are_reported() {
         &["setup", "now"],
         &["setup", "--max-used-mib", "0"],
         &["first", "1", "--dry-run"],
-        &["pause", "--help"],
+        &["pause", "--now"],
+        &["--version", "now"],
         &["cancel", "x"],
         &["nonsense"],
     ] {
@@ -942,4 +943,52 @@ fn a_fault_that_lasts_is_noted_once() {
     fs::remove_dir(queue.path("state.new")).unwrap();
     assert!(finish(client).status.success());
     assert_eq!(queue.read("runner.log").lines().count(), 1);
+}
+
+#[test]
+fn help_and_the_version_are_shown_wherever_they_are_asked_for() {
+    let queue = Queue::new();
+    for args in [
+        &["help"][..],
+        &["--help"],
+        &["-h"],
+        &["run", "--help"],
+        &["run", "--name", "a", "-h"],
+        &["setup", "--help"],
+        &["pause", "--help"],
+    ] {
+        let output = queue.gpu(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(text(&output).contains("gpu run --name NAME"), "{args:?}");
+    }
+    assert!(
+        queue.ok(&["status"]).contains("queue: empty"),
+        "the help paused the queue"
+    );
+    assert_eq!(queue.ok(&["--version"]), concat!("gpu ", env!("CARGO_PKG_VERSION")));
+    // After the --, they are the command's.
+    let show = "import sys; print(*sys.argv[1:])";
+    let output = queue
+        .job("a", FREE, &[PYTHON, "-c", show, "--help", "-h", "--version"])
+        .finished();
+    assert_eq!(text(&output), "--help -h --version");
+}
+
+#[test]
+fn a_job_on_a_gpu_that_the_setup_dropped_does_not_delay_the_others_in_the_estimate() {
+    let queue = Queue::with_cards(&TWO_CARDS);
+    let running = ["a", "b"].map(|name| queue.start(name, "running", "time.sleep(60)"));
+    assert!(queue.ok(&["status"]).contains("running  a  on GPU 0"));
+    let only_1 = queue.setup(&["--only", "1", "--max-used-mib", "4000"]).finished();
+    assert!(only_1.status.success());
+    let waiting = queue.start("c", "waiting", "pass");
+    let status = queue.ok(&["status"]);
+    assert!(status.contains("waiting  c  ~5 min, starts in ~5 min"), "{status}");
+    for id in ["1", "2"] {
+        queue.ok(&["cancel", id]);
+    }
+    for job in running {
+        finish(job);
+    }
+    assert!(finish(waiting).status.success());
 }
