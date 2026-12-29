@@ -37,6 +37,9 @@ that. Run it again after a change of cards, or to choose:
 | `--max-used-mib M` | A GPU is free when less than M MiB are in use |
 | `--nvidia-smi PATH` | Where `nvidia-smi` is, if it is not on `PATH` |
 
+To remove it again, let the jobs finish, run `cargo uninstall gpu` and delete the queue's folder:
+`%LOCALAPPDATA%\gpu-queue` on Windows, `~/.local/state/gpu-queue` on Linux.
+
 ## Use
 
 | Command | Effect |
@@ -67,7 +70,8 @@ that. Run it again after a change of cards, or to choose:
   is waiting for more GPUs.
 - A job that a restart or a crash interrupted 5 times is given up.
 - The queue and the output of each job, `ID.log`, are in `%LOCALAPPDATA%\gpu-queue` on Windows and in
-  `~/.local/state/gpu-queue` on Linux.
+  `~/.local/state/gpu-queue` on Linux. Until a job has finished, its environment is there too, so that it
+  can start again: encrypted for your account on Windows, readable only by you on Linux.
 
 ## Coding agents
 
@@ -108,3 +112,10 @@ them. All of this is a reminder and not a lock: a script can get around it.
 
 `cargo test` runs the real program with a stand-in for `nvidia-smi`, so it needs no GPU and touches none.
 It needs Python, and on Windows Git Bash; the WSL tests run where WSL has a distribution.
+
+Real jobs have run on one computer so far: Windows 11 with WSL 2 and a single GPU. Several GPUs and Linux
+without WSL are covered by the tests only.
+
+## License
+
+[MIT](LICENSE)
