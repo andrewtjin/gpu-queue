@@ -505,7 +505,14 @@ fn bad_usage_and_missing_programs_are_reported() {
         &["cancel", "x"],
         &["nonsense"],
     ] {
-        assert_eq!(queue.gpu(args).status.code(), Some(2), "{args:?}");
+        let refused = queue.gpu(args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        // The help is long, and what was wrong must not scroll away above it.
+        let said = String::from_utf8_lossy(&refused.stderr).to_string();
+        assert!(
+            said.lines().last().is_some_and(|line| line.starts_with("gpu: ")),
+            "{said}"
+        );
     }
     let missing = queue.job("a", FREE, &["no-such-program"]).finished();
     assert_eq!(missing.status.code(), Some(125));

@@ -40,16 +40,17 @@ One queue for this computer's NVIDIA GPUs. A job has its GPU to itself, first co
   gpu run --name NAME --mins N [--gpus N] [--max-used-mib M] -- COMMAND [ARGS...]
   gpu status
   gpu wait ID            follow a job again, for example after a restart
-  gpu cancel ID
+  gpu cancel ID          end a job at once, or take it out of the queue
   gpu first ID           put a waiting job at the front; does not stop a running job
   gpu pause [--stop]     freeze the running jobs and start nothing new
   gpu resume
 
-run queues COMMAND, follows its output and exits with its exit code. The job starts when its
-turn comes and a GPU is free: no job of the queue has it, and other programs use less of its
-memory than the limit from gpu setup, or than M MiB. --gpus asks for more than one. --mins is
-your estimate in whole minutes; it is shown to others and not enforced. On a computer with
-several GPUs, CUDA_VISIBLE_DEVICES tells COMMAND which it got.
+run queues COMMAND, follows its output and exits with its exit code. Both of COMMAND's output
+streams come out on standard output. The job starts when its turn comes and a GPU is free: no
+job of the queue has it, and other programs use less of its memory than the limit from gpu
+setup, or than M MiB. --gpus asks for more than one. --mins is your estimate in whole minutes;
+it is shown to others and not enforced. On a computer with several GPUs, CUDA_VISIBLE_DEVICES
+tells COMMAND which it got.
 
 The job belongs to a background runner, so it continues if the gpu run command is stopped;
 gpu cancel stops it. COMMAND gets no input; give it a file instead. Whatever COMMAND started is
@@ -64,11 +65,13 @@ or a shutdown stops gets SIGTERM and up to 60 seconds to save, which is not coun
 interruption. loginctl enable-linger starts jobs with the computer, whoever is signed in.
 
 pause keeps a job's progress and its GPU memory. pause --stop frees the memory: the job is
-stopped, and resume starts it again as after a restart.
+ended, and resume starts it again as after a restart. cancel and pause --stop end a job at
+once: it gets no signal that it could catch to save its work.
 
 Agents: first, pause and resume affect other sessions' jobs, so ask the user before using them.
 
-Exit codes of gpu itself: 2 bad usage, 125 internal failure or job given up, 130 cancelled.";
+Exit codes of gpu itself: 2 bad usage, 125 it could not do what was asked or the job was given
+up, 130 cancelled.";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -123,7 +126,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
 }
 
 fn usage_error(message: &str) -> ! {
-    tell!("gpu: {message}\n\n{USAGE}");
+    tell!("{USAGE}\n\ngpu: {message}");
     exit(2)
 }
 
