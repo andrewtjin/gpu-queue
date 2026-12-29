@@ -59,6 +59,14 @@ pub fn setup(store: &Store, choices: Choices) -> Result<i32> {
 }
 
 pub fn run(store: &Store, request: Request) -> Result<i32> {
+    #[cfg(windows)]
+    if let Some(argument) = system::rewritten_by_git_bash(&request.command) {
+        tell!(
+            "gpu: Git Bash rewrote a Linux path before gpu got it, so nothing was queued: {argument}\n\
+             Put MSYS_NO_PATHCONV=1 in front of gpu run"
+        );
+        return Ok(2);
+    }
     // A nested run would wait forever for the turn its own parent has.
     if std::env::var_os(MARKER).is_some() {
         let (program, args) = (&request.command[0], &request.command[1..]);

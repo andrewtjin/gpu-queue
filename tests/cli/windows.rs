@@ -59,6 +59,28 @@ fn output_of_git_bash_programs_is_kept() {
 }
 
 #[test]
+fn a_linux_path_that_git_bash_rewrote_is_refused_with_the_remedy() {
+    let queue = Queue::new();
+    for rewritten in [
+        "C:/Program Files/Git/home/me/train.sh",
+        "--config=C:/Program Files/Git/home/me/a.yaml",
+    ] {
+        let refused = queue.job("a", FREE, &["wsl", "-e", "sh", rewritten]).finished();
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{rewritten}: {error}");
+        assert!(
+            error.contains(rewritten) && error.contains("MSYS_NO_PATHCONV=1"),
+            "{error}"
+        );
+    }
+    assert!(!queue.path("1.log").exists());
+    if has_wsl() {
+        let windows_path = ["wsl.exe", "--cd", r"C:\Windows", "-e", "true"];
+        assert!(queue.job("a", FREE, &windows_path).finished().status.success());
+    }
+}
+
+#[test]
 fn a_job_whose_log_is_held_by_another_program_waits_and_nothing_runs_beside_it() {
     let queue = Queue::new();
     queue.ok(&["pause"]);

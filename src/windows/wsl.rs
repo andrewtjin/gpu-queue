@@ -2,6 +2,7 @@
 //! marker in their environment.
 
 use crate::store::{Environment, take};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Parents stop before their children and go on after them; a shell with job control that sees a child stop
@@ -12,6 +13,31 @@ grep -lsF "$1" /proc/[0-9]*/environ | cut -d / -f 3 | sort $order | while read -
     kill -"$2" "$pid"
     [ "$2" != STOP ] || grep -q '^State:.T' "/proc/$pid/status" || sleep 0.01
 done"#;
+
+/// The argument of a WSL command in which Git Bash took a Linux path for one below its own folder.
+pub fn rewritten_by_git_bash(command: &[String]) -> Option<&str> {
+    let is_wsl = Path::new(&command[0])
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("wsl"));
+    let is_below_git_bash = |path: &str| {
+        let path = Path::new(path);
+        path.is_absolute()
+            && path
+                .ancestors()
+                .any(|folder| folder.join("usr/bin/msys-2.0.dll").is_file())
+    };
+    let is_rewritten = |argument: &&str| {
+        is_below_git_bash(argument)
+            || argument
+                .split_once('=')
+                .is_some_and(|(_, value)| is_below_git_bash(value))
+    };
+    command[1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|_| is_wsl)
+        .find(is_rewritten)
+}
 
 /// Lets WSL see `names`, besides what the job's own WSLENV lists.
 pub fn share(environment: &mut Environment, names: &[&str]) {

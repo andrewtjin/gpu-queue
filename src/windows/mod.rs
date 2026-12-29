@@ -5,7 +5,7 @@ mod wsl;
 
 pub use input::is_waiting as input_is_waiting;
 pub use tree::Tree;
-pub use wsl::share as share_with_wsl;
+pub use wsl::{rewritten_by_git_bash, share as share_with_wsl};
 
 use crate::Result;
 use crate::runner::START;
