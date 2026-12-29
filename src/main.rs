@@ -59,6 +59,10 @@ After a restart or a crash, an unfinished job is started again from its first li
 sign in, so COMMAND should resume from its own checkpoint. GPU_QUEUE_START is 1 on the first
 start and higher on later ones. After 5 interruptions the job is given up.
 
+On Linux, restarts need systemd; without it, run gpu status after one. A job that a sign-out
+or a shutdown stops gets SIGTERM and up to 60 seconds to save, which is not counted as an
+interruption. loginctl enable-linger starts jobs with the computer, whoever is signed in.
+
 pause keeps a job's progress and its GPU memory. pause --stop frees the memory: the job is
 stopped, and resume starts it again as after a restart.
 

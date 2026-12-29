@@ -43,6 +43,7 @@ that. Run it again after a change of cards, or to choose:
 |---|---|
 | `gpu run --name NAME --mins N -- COMMAND` | Queue COMMAND, follow its output, exit with its exit code |
 | `gpu run ... --gpus 2 -- COMMAND` | The same with two GPUs |
+| `gpu run ... -- wsl -e COMMAND` | On Windows, the same for a Linux command in WSL |
 | `gpu status` | What is running, waiting and finished |
 | `gpu wait ID` | Follow a job again |
 | `gpu cancel ID` | Stop a job, or take it out of the queue |
@@ -60,6 +61,8 @@ that. Run it again after a change of cards, or to choose:
   for the job's input and queues at most the last line.
 - After a restart of the computer, an unfinished job starts again once you sign in. Your program should
   continue from its own checkpoint; `GPU_QUEUE_START` tells it which start this is.
+- On a Linux server, run `loginctl enable-linger` once: jobs then start with the computer and do not
+  depend on who is signed in.
 - With several GPUs, a job sees only its own, through `CUDA_VISIBLE_DEVICES`. No job overtakes one that
   is waiting for more GPUs.
 - A job that a restart or a crash interrupted 5 times is given up.
@@ -95,22 +98,11 @@ them. All of this is a reminder and not a lock: a script can get around it.
 
 ## Limits
 
-- **GPUs that do not report their memory use**, such as those that share the computer's memory: the
-  queue knows only of its own jobs, not of other programs.
-- **GPUs split with MIG** count as one GPU.
-- **WSL:** install it in Windows and queue Linux commands with `gpu run ... -- wsl -e COMMAND`. A second
-  queue inside WSL would not know of the first.
-- **Several users** of one computer each have their own queue. A queue still waits while another user's
-  program fills the GPU's memory.
-- **Restarts on Linux** go through a systemd user unit. Without systemd, run `gpu status` after a restart.
-  A job that a sign-in started again gets SIGTERM and up to 60 seconds to save when you sign out. It goes on
-  at the next sign-in, and that does not count as an interruption. On a server, run `loginctl enable-linger`
-  once: jobs then start with the computer and do not depend on who is signed in.
-- **`umask` and `ulimit`** on Linux come from the command that started the background process, not from
-  each `gpu run`. Set them inside COMMAND if they matter.
-- **Git Bash** cannot open `/dev/stderr` or `/dev/stdout` by name in a job. Write `>&2` instead of
-  `> /dev/stderr`. It also turns an argument that starts with a Linux path into a Windows path. Put
-  `MSYS_NO_PATHCONV=1` in front, as in `MSYS_NO_PATHCONV=1 gpu run ... -- wsl -e /home/me/train.sh`.
+- A GPU split with MIG counts as one GPU.
+- Each user of a computer has their own queue. A queue still waits while another user's program fills a
+  GPU's memory.
+- A Git Bash script cannot open `/dev/stderr` or `/dev/stdout` by name in a job. Write `>&2` instead of
+  `> /dev/stderr`.
 
 ## Work on it
 
