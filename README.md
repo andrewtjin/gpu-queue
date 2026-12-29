@@ -48,11 +48,11 @@ To remove it again, let the jobs finish, run `cargo uninstall gpu` and delete th
 | `gpu run ... --gpus 2 -- COMMAND` | The same with two GPUs |
 | `gpu run ... -- wsl -e COMMAND` | On Windows, the same for a Linux command in WSL |
 | `gpu status` | What is running, waiting and finished |
-| `gpu wait ID` | Follow a job again |
-| `gpu cancel ID` | Stop a job, or take it out of the queue |
+| `gpu wait ID` | Follow a job from here on; it names the file with the output so far |
+| `gpu cancel ID` | End a job at once, or take it out of the queue |
 | `gpu first ID` | Move a waiting job to the front |
 | `gpu pause` | Freeze the running jobs where they are; they keep their GPU memory |
-| `gpu pause --stop` | Stop the running jobs and free the memory; they start again on resume |
+| `gpu pause --stop` | End the running jobs at once and free the memory; they start again on resume |
 | `gpu resume` | Go on |
 
 `gpu help` has the details. In short:
@@ -71,8 +71,10 @@ To remove it again, let the jobs finish, run `cargo uninstall gpu` and delete th
 - With several GPUs, a job sees only its own, through `CUDA_VISIBLE_DEVICES`. No job overtakes one that
   is waiting for more GPUs.
 - A job that a restart or a crash interrupted 5 times is given up.
+- `gpu cancel` and `gpu pause --stop` give a job no signal that it could catch to save its work.
 - The queue and the output of each job, `ID.log`, are in `%LOCALAPPDATA%\gpu-queue` on Windows and in
-  `~/.local/state/gpu-queue` on Linux. Until a job has finished, its environment is there too, so that it
+  `~/.local/state/gpu-queue` on Linux, or below `XDG_STATE_HOME` where that is set. The last 100 finished
+  jobs are kept. Until a job has finished, its environment is there too, so that it
   can start again: encrypted for your account on Windows, and on Linux a plain file that only you and root
   can read. `GPU_QUEUE_DIR` moves the folder; it must be one that only you can write to, because whoever
   can write to it can add a job that runs as you.
@@ -84,7 +86,8 @@ Tell them to use it, for example in `CLAUDE.md` or `AGENTS.md`:
 > Run anything that uses the GPU through `gpu run --name NAME --mins N -- COMMAND`. Ask before
 > `gpu first`, `gpu pause` or `gpu resume`.
 
-An agent can cancel only the jobs of its own session. To have Claude Code ask you before an agent moves
+A Claude Code session can cancel only the jobs that it queued itself; other agents are not told apart
+from you. To have Claude Code ask you before an agent moves
 its job up or pauses the queue, and to hide the GPUs from commands that skip the queue, add this to
 `~/.claude/settings.json`:
 
@@ -100,7 +103,8 @@ its job up or pauses the queue, and to hide the GPUs from commands that skip the
 }
 ```
 
-`WSLENV` hides the GPUs from commands in WSL too. A few Linux programs, such as vllm, do not load with -1;
+`WSLENV` hides the GPUs from commands in WSL too; if you have a `WSLENV` already, add the name to it. A few
+Linux programs, such as vllm, do not load with -1;
 start those with `CUDA_VISIBLE_DEVICES=` (empty), which hides the GPUs as well. Jobs in the queue still see
 them. All of this is a reminder and not a lock: a script can get around it.
 
