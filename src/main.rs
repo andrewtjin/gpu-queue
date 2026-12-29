@@ -99,7 +99,7 @@ fn dispatch(args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     if matches!(words[..], ["--version" | "-V"]) {
-        say!("gpu {}", env!("CARGO_PKG_VERSION"));
+        say!("gpu-broken {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     let store = Store::open()?;
