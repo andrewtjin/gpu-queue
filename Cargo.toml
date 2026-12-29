@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "One queue for a computer's NVIDIA GPUs"
 repository = "https://github.com/andrewtjin/gpu-queue"
+license = "MIT"
 publish = false
 
 [dependencies]
