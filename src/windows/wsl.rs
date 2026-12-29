@@ -2,6 +2,7 @@
 //! marker in their environment.
 
 use crate::store::{Environment, take};
+use std::env;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,15 +17,21 @@ done"#;
 
 /// The argument of a WSL command in which Git Bash took a Linux path for one below its own folder.
 pub fn rewritten_by_git_bash(command: &[String]) -> Option<&str> {
+    if env::var_os("MSYS_NO_PATHCONV").is_some() {
+        return None;
+    }
+    // Git Bash takes /tmp for this folder. Outside Git Bash a path below it is the user's own.
+    let temp = env::var_os("MSYSTEM").map(|_| env::temp_dir());
     let is_wsl = Path::new(&command[0])
         .file_stem()
         .is_some_and(|name| name.eq_ignore_ascii_case("wsl"));
     let is_below_git_bash = |path: &str| {
         let path = Path::new(path);
-        path.is_absolute()
-            && path
-                .ancestors()
-                .any(|folder| folder.join("usr/bin/msys-2.0.dll").is_file())
+        let is_below_temp = temp.as_ref().is_some_and(|temp| path.starts_with(temp));
+        let is_below_its_folder = path
+            .ancestors()
+            .any(|folder| folder.join("usr/bin/msys-2.0.dll").is_file());
+        path.is_absolute() && (is_below_temp || is_below_its_folder)
     };
     let is_rewritten = |argument: &&str| {
         is_below_git_bash(argument)

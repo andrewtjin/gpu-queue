@@ -61,19 +61,41 @@ fn output_of_git_bash_programs_is_kept() {
 #[test]
 fn a_linux_path_that_git_bash_rewrote_is_refused_with_the_remedy() {
     let queue = Queue::new();
-    for rewritten in [
-        "C:/Program Files/Git/home/me/train.sh",
-        "--config=C:/Program Files/Git/home/me/a.yaml",
-    ] {
-        let refused = queue.job("a", FREE, &["wsl", "-e", "sh", rewritten]).finished();
-        let error = String::from_utf8_lossy(&refused.stderr);
-        assert_eq!(refused.status.code(), Some(2), "{rewritten}: {error}");
+    let below_temp = std::env::temp_dir()
+        .join("run.sh")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let below_git = "C:/Program Files/Git/home/me/train.sh";
+    let run = |argument: &str, in_git_bash: bool, with_remedy: bool| {
+        let mut command = queue.job("a", FREE, &["wsl", "-e", "sh", argument]);
+        command.env_remove("MSYSTEM").env_remove("MSYS_NO_PATHCONV");
+        if in_git_bash {
+            command.env("MSYSTEM", "MINGW64");
+        }
+        if with_remedy {
+            command.env("MSYS_NO_PATHCONV", "1");
+        }
+        let output = command.finished();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    for rewritten in [below_git, "--config=C:/Program Files/Git/home/me/a.yaml", &below_temp] {
+        let (code, error) = run(rewritten, true, false);
+        assert_eq!(code, Some(2), "{rewritten}: {error}");
         assert!(
             error.contains(rewritten) && error.contains("MSYS_NO_PATHCONV=1"),
             "{error}"
         );
     }
     assert!(!queue.path("1.log").exists());
+    // Outside Git Bash a path below the folder for temporary files is the user's own, and so is any path with the remedy.
+    for (argument, in_git_bash, with_remedy) in [(below_temp.as_str(), false, false), (below_git, true, true)] {
+        let (_, error) = run(argument, in_git_bash, with_remedy);
+        assert!(!error.contains("Git Bash"), "{argument}: {error}");
+    }
     if has_wsl() {
         let windows_path = ["wsl.exe", "--cd", r"C:\Windows", "-e", "true"];
         assert!(queue.job("a", FREE, &windows_path).finished().status.success());
