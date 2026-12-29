@@ -151,7 +151,7 @@ fn progress(store: &Store, state: &State, job: &Job) -> String {
         _ if job.gpus > registered => starts_when(store, job),
         _ if state.pause.is_some() => "waiting; the queue is paused until gpu resume".into(),
         (_, Some(_)) if is_next && registered > 1 => format!("next, {}", starts_when(store, job)),
-        (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), first.name),
+        (_, Some(first)) => format!("waiting, {} ahead, first is {}", ahead.len(), plain(&first.name)),
         (_, None) => format!("first in line, {}", starts_when(store, job)),
     }
 }
@@ -253,7 +253,7 @@ pub fn pause(store: &Store, how: Pause) -> Result<i32> {
         say!(
             "job {} ({}) is frozen and keeps its GPU memory; gpu pause --stop frees it",
             job.id,
-            job.name
+            plain(&job.name)
         );
     }
     print_gpus(&gpus(store));
@@ -314,6 +314,7 @@ pub fn status(store: &Store) -> Result<i32> {
     let left = registered.saturating_sub(state.taken_gpus().len());
     let mut free_in = vec![0; registered.max(1)];
     for job in state.unfinished() {
+        let name = plain(&job.name);
         let what = match &job.phase {
             Phase::Running {
                 since,
@@ -331,9 +332,9 @@ pub fn status(store: &Store) -> Result<i32> {
                 } else {
                     String::new()
                 };
-                format!("{what}  {}  {place}{elapsed} of ~{} min", job.name, job.mins)
+                format!("{what}  {name}  {place}{elapsed} of ~{} min", job.mins)
             }
-            _ if job.gpus > registered => format!("waiting  {}  {}", job.name, starts_when(store, job)),
+            _ if job.gpus > registered => format!("waiting  {name}  {}", starts_when(store, job)),
             _ => {
                 let wait_mins = take_turn(&mut free_in, job.gpus, job.mins);
                 let starts = match state.pause {
@@ -342,10 +343,10 @@ pub fn status(store: &Store) -> Result<i32> {
                     None if wait_mins == 0 => "starts when a job ahead of it ends".into(),
                     None => format!("starts in ~{wait_mins} min"),
                 };
-                format!("waiting  {}  ~{} min, {starts}", job.name, job.mins)
+                format!("waiting  {name}  ~{} min, {starts}", job.mins)
             }
         };
-        say!("{:>4}  {what}  {}", job.id, job.dir.display());
+        say!("{:>4}  {what}  {}", job.id, plain(job.dir.display()));
     }
     let finished: Vec<(&Job, i32)> = state
         .jobs
@@ -359,11 +360,18 @@ pub fn status(store: &Store) -> Result<i32> {
         say!(
             "{:>4}  finished  {}  exit code {code}  {}",
             job.id,
-            job.name,
-            job.dir.display()
+            plain(&job.name),
+            plain(job.dir.display())
         );
     }
     Ok(0)
+}
+
+/// A name or a folder as a terminal can show it; as it is, it could move the cursor or reverse a line.
+fn plain(text: impl ToString) -> String {
+    let steers = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let shown = |c| if steers(c) { '?' } else { c };
+    text.to_string().chars().map(shown).collect()
 }
 
 /// Gives a job the GPUs that are free first and returns in how many minutes that is.

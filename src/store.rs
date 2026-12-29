@@ -133,7 +133,7 @@ impl Store {
             Some(dir) => std::path::absolute(dir)?,
             None => system::state_folder()?.join("gpu-queue"),
         };
-        system::create_private_folder(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        system::create_private_folder(&dir).map_err(|e| format!("cannot use {}: {e}", dir.display()))?;
         Ok(Store { dir })
     }
 
@@ -286,18 +286,31 @@ impl Store {
 
     fn load(&self) -> Result<State> {
         let path = self.dir.join("state.json");
-        match fs::read(&path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|e| {
-                format!(
-                    "{} is damaged or was written by another version of gpu. Let that version finish its jobs, \
-                     then delete the file: {e}",
-                    path.display()
-                )
-            })?),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(State::default()),
-            Err(error) => Err(error.into()),
+        let damaged = |reason: &dyn std::fmt::Display| {
+            format!(
+                "{} is damaged or was written by another version of gpu. Let that version finish its jobs, \
+                 then delete the file: {reason}",
+                path.display()
+            )
+        };
+        let state: State = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| damaged(&e))?,
+            Err(error) if error.kind() == ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error.into()),
+        };
+        match state.jobs.iter().find(|job| !is_marker(&job.marker)) {
+            Some(job) => Err(damaged(&format!("job {} has no proper marker", job.id)).into()),
+            None => Ok(state),
         }
     }
+}
+
+/// A marker is searched for in every process, in WSL by a command that runs as root. Other text, or none,
+/// could match processes that are not the job's.
+fn is_marker(text: &str) -> bool {
+    let parts: Vec<&str> = text.strip_suffix('.').unwrap_or_default().split('-').collect();
+    let is_number = |part: &&str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    parts.len() == 3 && parts.iter().all(is_number)
 }
 
 fn cannot_write(path: &Path, error: &std::io::Error) -> String {

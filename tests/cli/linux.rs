@@ -1,6 +1,6 @@
 use crate::queue::*;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -441,4 +441,62 @@ fn an_argument_that_is_not_unicode_is_refused() {
     let argument: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
     let refused = Queue::new().run("a", "pass").arg(argument).finished();
     assert_eq!(refused.status.code(), Some(2));
+}
+
+#[test]
+fn a_folder_that_other_users_can_reach_is_refused() {
+    let queue = Queue::new();
+    let set_mode = |mode| fs::set_permissions(queue.folder(), PermissionsExt::from_mode(mode)).unwrap();
+    for open in [0o777, 0o750] {
+        set_mode(open);
+        let refused = queue.run("a", "pass").finished();
+        set_mode(0o700);
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(125), "{open:o}: {error}");
+        assert!(error.contains("chmod 700"), "{error}");
+    }
+    assert!(!queue.path("1.log").exists());
+    assert!(queue.run("a", "pass").finished().status.success());
+    let me = queue.folder().metadata().unwrap().uid();
+    if fs::metadata("/root").is_ok_and(|about| about.uid() != me) {
+        let refused = queue.command(&["status"]).env("GPU_QUEUE_DIR", "/root").finished();
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(125));
+        assert!(error.contains("another user"), "{error}");
+    }
+}
+
+#[test]
+fn a_saved_environment_is_not_written_through_a_link() {
+    let queue = Queue::new();
+    fs::write(queue.path("mine"), "kept").unwrap();
+    symlink(queue.path("mine"), queue.path("1.env")).unwrap();
+    let refused = queue.run("a", "pass").finished();
+    assert_eq!(refused.status.code(), Some(125));
+    assert_eq!(queue.read("mine"), "kept");
+}
+
+#[test]
+fn a_program_whose_path_would_add_lines_to_the_sign_in_entry_gets_none() {
+    let (home, queue) = (Home::new(), Queue::new());
+    let folder = home.0.path().join("a\nExecStart=true\n#");
+    fs::create_dir(&folder).unwrap();
+    let program = folder.join("gpu");
+    fs::copy(env!("CARGO_BIN_EXE_gpu"), &program).unwrap();
+    let mut setup = queue.command_of(&program, &["setup"]);
+    setup.env_remove("GPU_QUEUE_DIR").env("PATH", home.0.path());
+    setup.env("XDG_CONFIG_HOME", home.0.path().join("config"));
+    setup.env("XDG_STATE_HOME", home.0.path().join("state"));
+    let said = text(&setup.finished());
+    assert!(said.contains("After a restart, run gpu status"), "{said}");
+}
+
+#[test]
+fn a_folder_name_that_would_steer_a_terminal_is_not_printed_as_it_is() {
+    let queue = Queue::new();
+    let folder = queue.path("a\u{1b}[2Jb");
+    fs::create_dir(&folder).unwrap();
+    assert!(queue.run("a", "pass").current_dir(&folder).finished().status.success());
+    let status = queue.ok(&["status"]);
+    assert!(status.contains("a?[2Jb") && !status.contains('\u{1b}'), "{status:?}");
 }

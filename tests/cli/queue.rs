@@ -23,6 +23,9 @@ impl Queue {
 
     pub fn with_cards(cards: &[&str]) -> Queue {
         let queue = Queue(TempDir::new().unwrap());
+        // gpu takes no folder that other users can open.
+        #[cfg(unix)]
+        fs::set_permissions(queue.folder(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         queue.set_cards(cards);
         fs::write(queue.path("job.py"), include_str!("job.py")).unwrap();
         fs::write(

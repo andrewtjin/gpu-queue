@@ -992,3 +992,34 @@ fn a_job_on_a_gpu_that_the_setup_dropped_does_not_delay_the_others_in_the_estima
     }
     assert!(finish(waiting).status.success());
 }
+
+#[test]
+fn a_name_that_would_reverse_a_line_is_not_printed_as_it_is() {
+    let queue = Queue::new();
+    assert!(
+        queue
+            .job("a\u{202e}b", FREE, &[PYTHON, "-c", ""])
+            .finished()
+            .status
+            .success()
+    );
+    let status = queue.ok(&["status"]);
+    assert!(status.contains("finished  a?b  "), "{status:?}");
+}
+
+#[test]
+fn a_queue_whose_job_has_no_proper_mark_is_not_used() {
+    let queue = Queue::new();
+    assert!(queue.run("a", "pass").finished().status.success());
+    wait_until("the runner to end", || !queue.is_locked("runner.lock"));
+    let state = queue.read("state.json");
+    for mark in ["", "PATH", "1-2-x.", "1-2-3"] {
+        queue.edit_state(|state| state["jobs"][0]["marker"] = mark.into());
+        let refused = queue.gpu(&["status"]);
+        let error = String::from_utf8_lossy(&refused.stderr).to_string();
+        assert_eq!(refused.status.code(), Some(125), "{mark:?}");
+        assert!(error.contains("state.json"), "{error}");
+    }
+    fs::write(queue.path("state.json"), state).unwrap();
+    assert!(queue.ok(&["status"]).contains("finished  a  "));
+}

@@ -11,6 +11,8 @@ pub fn save(path: &Path, data: &[u8]) -> Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        // Never through a link that someone left in its place.
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     file.write_all(data)
 }

@@ -14,7 +14,7 @@ use crate::Result;
 use crate::runner::RUN;
 use std::env;
 use std::fs::{self, DirBuilder, File, Metadata};
-use std::io::ErrorKind;
+use std::io::{Error, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -75,9 +75,18 @@ fn base_folder(variable: &str, below_home: &str) -> Result<PathBuf> {
     }
 }
 
-/// A folder that exists already keeps its permissions.
+/// Whoever can write to the folder can add a job, and whoever can read it sees what every job printed. So a
+/// folder that exists already must be the user's alone too.
 pub fn create_private_folder(path: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let about = path.metadata()?;
+    if about.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::other("it belongs to another user. Choose a folder of your own"));
+    }
+    if about.mode() & 0o077 != 0 {
+        return Err(Error::other("other users can open it. Run chmod 700 on it"));
+    }
+    Ok(())
 }
 
 pub fn spawn_hidden(command: &mut Command) -> std::io::Result<Child> {
@@ -137,8 +146,11 @@ pub fn set_sign_in_entry(wanted: bool) -> Result<()> {
         return Ok(());
     }
     let program = this_program()?.display().to_string();
-    if program.contains(['\\', '"', '\'']) {
-        return Err(format!("systemd takes no program from a path with a quote or a backslash: {program}").into());
+    if program.contains(|c: char| c.is_control() || ['\\', '"', '\''].contains(&c)) {
+        return Err(format!(
+            "systemd takes no program from a path with a quote, a backslash or a line break: {program:?}"
+        )
+        .into());
     }
     let program = program.replace('%', "%%");
     fs::create_dir_all(&wants).map_err(|e| format!("cannot create {}: {e}", wants.display()))?;
