@@ -417,6 +417,26 @@ hold('child')",
 }
 
 #[test]
+fn a_job_has_the_umask_and_the_limits_of_the_command_that_queued_it() {
+    let queue = Queue::new();
+    // The runner comes from this command, which has other settings.
+    let first = queue.start("a", "running", "wait_for('go')");
+    let script = format!(
+        "umask 027; ulimit -n 333; exec '{}' run --name b --mins 1 -- sh -c 'umask; ulimit -n; env | grep -c GPU_QUEUE'",
+        env!("CARGO_BIN_EXE_gpu")
+    );
+    let second = queue
+        .command_of(std::path::Path::new("sh"), &["-c", &script])
+        .spawn()
+        .unwrap();
+    queue.wait_for_status("waiting  b  ");
+    fs::write(queue.path("go"), "").unwrap();
+    assert!(finish(first).status.success());
+    // The job sees the queue's folder, its own mark and the number of its start, and nothing more of the queue.
+    assert_eq!(text(&finish(second)), "0027\n333\n3");
+}
+
+#[test]
 fn an_argument_that_is_not_unicode_is_refused() {
     let argument: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff");
     let refused = Queue::new().run("a", "pass").arg(argument).finished();

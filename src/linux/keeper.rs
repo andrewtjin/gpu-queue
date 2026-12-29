@@ -3,7 +3,7 @@
 //! keeper's input or dies.
 
 use super::processes::{descendants, signal};
-use super::{LONGEST_WAIT_FOR_DEATH, catch_end_signal, exit_code, told_to_end};
+use super::{LONGEST_WAIT_FOR_DEATH, catch_end_signal, exit_code, limits, told_to_end};
 use crate::Result;
 use crate::runner::GIVEN_UP;
 use std::io::pipe;
@@ -70,6 +70,7 @@ fn start(command: &[String]) -> std::io::Result<i32> {
     let (input, _) = pipe()?;
     let mut job = Command::new(&command[0]);
     job.args(&command[1..]).stdin(input).process_group(0);
+    limits::give(&mut job);
     unsafe {
         job.pre_exec(|| {
             // Only for the case that the keeper itself is killed.

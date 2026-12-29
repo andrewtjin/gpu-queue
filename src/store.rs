@@ -183,6 +183,8 @@ impl Store {
             };
             environment.insert(name, value);
         }
+        #[cfg(target_os = "linux")]
+        system::note_umask_and_limits(&mut environment);
         let environment = serde_json::to_vec(&environment)?;
         let dir = std::env::current_dir()?;
         self.update(|state| {
