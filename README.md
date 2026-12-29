@@ -59,11 +59,13 @@ To remove it again, let the jobs finish, run `cargo uninstall gpu` and delete th
 
 - A job goes on when the command that queued it is stopped, or its terminal is closed.
 - Everything a job started ends with it, except work that it hands to a service, such as `docker run` or
-  `systemd-run`; pausing does not reach that either.
+  `systemd-run`; pausing does not reach that either. On Windows, `gpu` finds a job's Linux processes by
+  looking through every running WSL distribution as root.
 - A job gets no input. In a loop over a list, add `< /dev/null` to `gpu run`; without it, it takes the list
   for the job's input and queues at most the last line.
 - After a restart of the computer, an unfinished job starts again once you sign in. Your program should
-  continue from its own checkpoint; `GPU_QUEUE_START` tells it which start this is.
+  continue from its own checkpoint; `GPU_QUEUE_START` tells it which start this is. It gets the environment
+  it was queued with, even if a token in it has expired since.
 - On a Linux server, run `loginctl enable-linger` once: jobs then start with the computer and do not
   depend on who is signed in.
 - With several GPUs, a job sees only its own, through `CUDA_VISIBLE_DEVICES`. No job overtakes one that
@@ -71,7 +73,9 @@ To remove it again, let the jobs finish, run `cargo uninstall gpu` and delete th
 - A job that a restart or a crash interrupted 5 times is given up.
 - The queue and the output of each job, `ID.log`, are in `%LOCALAPPDATA%\gpu-queue` on Windows and in
   `~/.local/state/gpu-queue` on Linux. Until a job has finished, its environment is there too, so that it
-  can start again: encrypted for your account on Windows, readable only by you on Linux.
+  can start again: encrypted for your account on Windows, and on Linux a plain file that only you and root
+  can read. `GPU_QUEUE_DIR` moves the folder; it must be one that only you can write to, because whoever
+  can write to it can add a job that runs as you.
 
 ## Coding agents
 
